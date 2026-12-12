@@ -1978,6 +1978,12 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
     let token = LocalConfig::get_option("access_token");
+    // The standalone account API token is not a rendezvous/pro-server token.
+    let token = if token == LocalConfig::get_option("uu-account-token") {
+        String::new()
+    } else {
+        token
+    };
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {

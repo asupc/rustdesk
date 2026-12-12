@@ -947,10 +947,11 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
     super.initState();
     _recentPeers = Peers(
       name: 'uu_recent_peers',
-      getInitPeers: () => RxList<Peer>(),
+      getInitPeers: null,
       loadEvent: 'load_recent_peers',
     );
     _recentPeers.addListener(_onRecentUpdated);
+    gFFI.serverModel.serverId.addListener(_onRecentUpdated);
     bind.mainLoadRecentPeers();
     _pollTimer = Timer.periodic(const Duration(seconds: 20), (_) {
       if (gFFI.accountSyncModel.isLoggedIn) {
@@ -961,6 +962,9 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
   }
 
   void _onRecentUpdated() {
+    if (_recentPeers.event == UpdateEvent.load && _recentPeers.peers.isNotEmpty) {
+      bind.queryOnlines(ids: _recentPeers.peers.map((p) => p.id).toList());
+    }
     if (mounted) setState(() {});
   }
 
@@ -968,6 +972,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
   void dispose() {
     _pollTimer?.cancel();
     _recentPeers.removeListener(_onRecentUpdated);
+    gFFI.serverModel.serverId.removeListener(_onRecentUpdated);
     _recentPeers.dispose();
     _searchCtrl.dispose();
     super.dispose();
@@ -1005,7 +1010,6 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
               ? localName
               : existing.name,
           platform: existing.platform.isEmpty ? p.platform : existing.platform,
-          online: existing.online || p.online,
           recent: true,
         );
       } else {
@@ -1044,6 +1048,13 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
         final loggedIn = sync.isLoggedIn;
         final syncedList = sync.devices.toList();
         final devices = _buildMergedDevices(syncedList, loggedIn);
+        final localId = normalizeUuPeerId(gFFI.serverModel.serverId.text);
+        final localDevices = devices.where((d) => d.id == localId).toList();
+        final otherDevices = devices.where((d) => d.id != localId).toList();
+        final groupedDevices = <_DisplayDevice?>[
+          if (localDevices.isNotEmpty) ...[null, ...localDevices],
+          if (otherDevices.isNotEmpty) ...[null, ...otherDevices],
+        ];
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1215,7 +1226,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                 child: devices.isEmpty
                     ? _buildEmptyState(context, loggedIn)
                     : ListView.separated(
-                        itemCount: devices.length,
+                        itemCount: groupedDevices.length,
                         separatorBuilder: (_, __) => Padding(
                           padding: EdgeInsets.only(left: 70, right: 16),
                           child: Divider(
@@ -1223,14 +1234,26 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                               thickness: 1,
                               color: p.border),
                         ),
-                        itemBuilder: (_, index) =>
-                            _buildDeviceRow(context, devices[index]),
+                        itemBuilder: (_, index) {
+                          final device = groupedDevices[index];
+                          if (device != null) {
+                            return _buildDeviceRow(context, device);
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                            child: Text(
+                              index == 0 && localDevices.isNotEmpty
+                                  ? '本机' : '其它设备',
+                              style: TextStyle(fontSize: 12, color: p.secondary),
+                            ),
+                          );
+                        },
                       ),
               ),
             ),
             const SizedBox(height: 10),
             Text(
-              '提示：点击设备即可发起连接；服务端仅同步设备 ID、名称与在线状态，不保存设备验证密码。',
+              '提示：点击其它设备即可发起连接；服务端仅同步设备 ID、名称与在线状态，不保存设备验证密码。',
               style: TextStyle(fontSize: 11, color: p.secondary),
             ),
           ],
@@ -1292,8 +1315,11 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
   Widget _buildDeviceRow(BuildContext context, _DisplayDevice dev) {
     final p = UuPalette.of(context);
     final displayId = formatUuPeerId(dev.id);
+    final isLocal = dev.id == normalizeUuPeerId(gFFI.serverModel.serverId.text);
     return InkWell(
-      onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
+      onTap: isLocal
+          ? null
+          : () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
       hoverColor: p.cardHover,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -1378,27 +1404,29 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
               background:
                   dev.online ? p.successTint : p.neutralTint,
             ),
-            const SizedBox(width: 10),
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: p.tint,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  '连接',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: p.blue,
+            if (!isLocal) ...[
+              const SizedBox(width: 10),
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: p.tint,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    '连接',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: p.blue,
+                    ),
                   ),
                 ),
               ),
-            ),
+            ],
             if (dev.synced) ...[
               const SizedBox(width: 6),
               IconButton(

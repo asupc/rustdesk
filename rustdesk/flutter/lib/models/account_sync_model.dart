@@ -154,6 +154,7 @@ class AccountSyncModel {
       } catch (_) {}
     }
     if (isLoggedIn) {
+      await bind.mainSetLocalOption(key: 'uu-account-token', value: token);
       await syncCurrentDevice();
     }
   }
@@ -211,6 +212,11 @@ class AccountSyncModel {
   Future<void> connectToDevice(BuildContext context, String peerId) async {
     final cleanId = normalizeUuPeerId(peerId);
     if (cleanId.isEmpty) return;
+    final myId = normalizeUuPeerId(await bind.mainGetMyId());
+    if (myId.isNotEmpty && cleanId == myId) {
+      showToast('不能远程连接本机');
+      return;
+    }
     String? password;
     if (isLoggedIn) {
       final ticket = await requestSameAccountTicket(cleanId);
@@ -265,6 +271,7 @@ class AccountSyncModel {
       final userObj = (body['user'] is Map<String, dynamic>)
           ? body['user'] as Map<String, dynamic>
           : <String, dynamic>{'name': user.trim(), 'display_name': user.trim()};
+      await bind.mainSetLocalOption(key: 'uu-account-token', value: token);
       await bind.mainSetLocalOption(key: 'access_token', value: token);
       await bind.mainSetLocalOption(
           key: 'user_info', value: jsonEncode(userObj));
@@ -302,6 +309,7 @@ class AccountSyncModel {
 
   Future<void> _clearLocalSession() async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
+    await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     username.value = '';
     displayName.value = '';
