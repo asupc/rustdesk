@@ -27,11 +27,16 @@ final class AccountSyncClient {
 
     record AuthResult(boolean ok, String token, String username, String displayName, String error) {}
 
-    record SyncedDevice(String id, String deviceName, String platform, String hostname, boolean online) {}
+    record SyncedDevice(String id, String deviceName, String platform, String hostname, boolean online,
+            boolean allowSameAccountPasswordless) {}
 
     record DeviceListResult(boolean ok, boolean unauthorized, List<SyncedDevice> devices, String error) {}
 
     record SimpleResult(boolean ok, boolean unauthorized, String error) {}
+
+    record TicketResult(boolean ok, boolean unauthorized, String ticket, String error) {}
+
+    record KeymapSyncResult(boolean ok, boolean unauthorized, JSONArray plans, JSONObject selections, String error) {}
 
     private record HttpResponse(int code, String body, String error) {}
 
@@ -62,10 +67,6 @@ final class AccountSyncClient {
         } catch (Exception ignored) {
             return null;
         }
-    }
-
-    static AuthResult register(String baseUrl, String username, String password) {
-        return authRequest(baseUrl + "/api/register", username, password);
     }
 
     static AuthResult login(String baseUrl, String username, String password) {
@@ -146,6 +147,76 @@ final class AccountSyncClient {
         }
     }
 
+    static TicketResult requestSameAccountTicket(String baseUrl, String token,
+            String targetPeerId, String requesterPeerId) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("target_peer_id", targetPeerId == null ? "" : targetPeerId);
+            payload.put("requester_peer_id", requesterPeerId == null ? "" : requesterPeerId);
+            HttpResponse resp = request("POST", baseUrl + "/api/account/same-account-ticket",
+                    token, payload.toString());
+            if (resp.error != null) {
+                return new TicketResult(false, false, "", resp.error);
+            }
+            if (resp.code == 401) {
+                return new TicketResult(false, true, "", "登录状态已过期");
+            }
+            JSONObject json = parseObject(resp.body);
+            if (resp.code >= 200 && resp.code < 300) {
+                String ticket = json.optString("ticket", "").trim();
+                if (!ticket.isEmpty()) {
+                    return new TicketResult(true, false, ticket, "");
+                }
+                return new TicketResult(false, false, "", "未获取到有效免密票据");
+            }
+            return new TicketResult(false, false, "",
+                    json.optString("error", "获取免密票据失败 (HTTP " + resp.code + ")"));
+        } catch (Exception e) {
+            return new TicketResult(false, false, "", "请求免密票据失败");
+        }
+    }
+
+    static KeymapSyncResult fetchKeymaps(String baseUrl, String token) {
+        try {
+            HttpResponse resp = request("GET", baseUrl + "/api/account/keymaps", token, null);
+            return parseKeymapResponse(resp);
+        } catch (Exception e) {
+            return new KeymapSyncResult(false, false, new JSONArray(), new JSONObject(), "拉取按键映射失败");
+        }
+    }
+
+    static KeymapSyncResult uploadKeymaps(String baseUrl, String token,
+            String plansJson, String selectionsJson) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("plans", new JSONArray(plansJson == null || plansJson.isEmpty() ? "[]" : plansJson));
+            payload.put("selections", new JSONObject(selectionsJson == null || selectionsJson.isEmpty() ? "{}" : selectionsJson));
+            HttpResponse resp = request("PUT", baseUrl + "/api/account/keymaps", token, payload.toString());
+            return parseKeymapResponse(resp);
+        } catch (Exception e) {
+            return new KeymapSyncResult(false, false, new JSONArray(), new JSONObject(), "上传按键映射失败");
+        }
+    }
+
+    private static KeymapSyncResult parseKeymapResponse(HttpResponse resp) {
+        if (resp.error != null) {
+            return new KeymapSyncResult(false, false, new JSONArray(), new JSONObject(), resp.error);
+        }
+        if (resp.code == 401) {
+            return new KeymapSyncResult(false, true, new JSONArray(), new JSONObject(), "登录状态已过期");
+        }
+        JSONObject json = parseObject(resp.body);
+        if (resp.code < 200 || resp.code >= 300) {
+            return new KeymapSyncResult(false, false, new JSONArray(), new JSONObject(),
+                    json.optString("error", "按键映射同步失败 (HTTP " + resp.code + ")"));
+        }
+        JSONArray plans = json.optJSONArray("plans");
+        JSONObject selections = json.optJSONObject("selections");
+        return new KeymapSyncResult(true, false,
+                plans != null ? plans : new JSONArray(),
+                selections != null ? selections : new JSONObject(), "");
+    }
+
     static void logout(String baseUrl, String token) {
         if (baseUrl == null || token == null || token.isEmpty()) return;
         try {
@@ -179,7 +250,8 @@ final class AccountSyncClient {
                         item.optString("device_name", "").trim(),
                         item.optString("platform", "").trim(),
                         item.optString("hostname", "").trim(),
-                        item.optBoolean("online", false)));
+                        item.optBoolean("online", false),
+                        item.optBoolean("allow_same_account_passwordless", false)));
             }
         }
         return new DeviceListResult(true, false, devices, "");

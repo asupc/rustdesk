@@ -325,33 +325,35 @@ class ToolbarState {
 }
 
 class _ToolbarTheme {
-  static const Color blueColor = MyTheme.button;
-  static const Color hoverBlueColor = MyTheme.accent;
-  static Color inactiveColor = Colors.grey[800]!;
-  static Color hoverInactiveColor = Colors.grey[850]!;
+  static const Color surfaceColor = Color(0xEB1B2230);
+  static const Color handleSurfaceColor = Color(0xE01B2230);
+  static const Color glassBorderColor = Color(0x28FFFFFF);
+  static const Color blueColor = Color(0xFF3A7BFC);
+  static const Color hoverBlueColor = Color(0xFF538EFF);
+  static const Color inactiveColor = Color(0x1FFFFFFF);
+  static const Color hoverInactiveColor = Color(0x36FFFFFF);
 
-  static const Color redColor = Colors.redAccent;
-  static const Color hoverRedColor = Colors.red;
+  static const Color redColor = Color(0xFFE5484D);
+  static const Color hoverRedColor = Color(0xFFDC383D);
   // kMinInteractiveDimension
-  static const double height = 20.0;
+  static const double height = 22.0;
   static const double dividerHeight = 12.0;
 
   static const double buttonSize = 32;
-  static const double buttonHMargin = 2;
+  static const double buttonHMargin = 3;
   static const double buttonVMargin = 6;
-  static const double iconRadius = 8;
-  static const double elevation = 3;
+  static const double iconRadius = 10;
+  static const double elevation = 8;
 
   static double dividerSpaceToAction = isWindows ? 8 : 14;
 
-  static double menuBorderRadius = isWindows ? 5.0 : 7.0;
+  static double menuBorderRadius = 12.0;
   static EdgeInsets menuPadding = isWindows
-      ? EdgeInsets.fromLTRB(4, 12, 4, 12)
-      : EdgeInsets.fromLTRB(6, 14, 6, 14);
-  static const double menuButtonBorderRadius = 3.0;
+      ? EdgeInsets.fromLTRB(6, 10, 6, 10)
+      : EdgeInsets.fromLTRB(6, 12, 6, 12);
+  static const double menuButtonBorderRadius = 8.0;
 
-  static Color borderColor(BuildContext context) =>
-      MyTheme.color(context).border3 ?? MyTheme.border;
+  static Color borderColor(BuildContext context) => glassBorderColor;
 
   static Color? dividerColor(BuildContext context) =>
       MyTheme.color(context).divider;
@@ -773,7 +775,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         offstage: _dragging.isTrue,
         child: Material(
           elevation: _ToolbarTheme.elevation,
-          shadowColor: MyTheme.color(context).shadow,
+          shadowColor: Colors.black.withOpacity(0.32),
+          color: _ToolbarTheme.handleSurfaceColor,
           borderRadius: borderRadius,
           child: _DraggableShowHide(
             id: widget.id,
@@ -857,24 +860,20 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     }
     if (!isWeb) toolbarItems.add(_RecordMenu());
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
-    final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
+    final toolbarBorderRadius = const BorderRadius.all(Radius.circular(14.0));
     // innerAxis: how the toolbar icons themselves flow.
     // outerAxis: how the toolbar block and the handle stack against each other
     // (perpendicular to the dock edge, so the handle hangs off the interior face).
     final innerAxis = isHorizontal ? Axis.horizontal : Axis.vertical;
     final outerAxis = isHorizontal ? Axis.vertical : Axis.horizontal;
     final spacer = isHorizontal
-        ? SizedBox(width: _ToolbarTheme.buttonHMargin * 2)
-        : SizedBox(height: _ToolbarTheme.buttonHMargin * 2);
+        ? const SizedBox(width: 6)
+        : const SizedBox(height: 6);
     final toolbarMaterial = Material(
       elevation: _ToolbarTheme.elevation,
-      shadowColor: MyTheme.color(context).shadow,
+      shadowColor: Colors.black.withOpacity(0.36),
       borderRadius: toolbarBorderRadius,
-      color: Theme.of(context)
-          .menuBarTheme
-          .style
-          ?.backgroundColor
-          ?.resolve(MaterialState.values.toSet()),
+      color: _ToolbarTheme.surfaceColor,
       child: SingleChildScrollView(
         scrollDirection: innerAxis,
         child: Theme(
@@ -3064,11 +3063,14 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
   Widget build(BuildContext context) {
     assert(widget.assetName != null || widget.icon != null);
     final icon = widget.icon ??
-        SvgPicture.asset(
-          widget.assetName!,
-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
-          width: _ToolbarTheme.buttonSize,
-          height: _ToolbarTheme.buttonSize,
+        Padding(
+          padding: const EdgeInsets.all(5.0),
+          child: SvgPicture.asset(
+            widget.assetName!,
+            colorFilter: const ColorFilter.mode(Colors.white, BlendMode.srcIn),
+            width: _ToolbarTheme.buttonSize - 10,
+            height: _ToolbarTheme.buttonSize - 10,
+          ),
         );
     var button = SizedBox(
       width: widget.width ?? _ToolbarTheme.buttonSize,
@@ -3149,11 +3151,14 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
   Widget build(BuildContext context) {
     assert(widget.svg != null || widget.icon != null);
     final icon = widget.icon ??
-        SvgPicture.asset(
-          widget.svg!,
-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
-          width: _ToolbarTheme.buttonSize,
-          height: _ToolbarTheme.buttonSize,
+        Padding(
+          padding: const EdgeInsets.all(5.0),
+          child: SvgPicture.asset(
+            widget.svg!,
+            colorFilter: const ColorFilter.mode(Colors.white, BlendMode.srcIn),
+            width: _ToolbarTheme.buttonSize - 10,
+            height: _ToolbarTheme.buttonSize - 10,
+          ),
         );
     final button = SizedBox(
         width: widget.width ?? _ToolbarTheme.buttonSize,

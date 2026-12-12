@@ -17,15 +17,12 @@ import '../pages/desktop_tab_page.dart';
 import '../../mobile/widgets/dialog.dart' show showServerSettings;
 import 'uu_design.dart';
 
-/// 弹窗：账号登录 / 注册（同步安卓端 ConnectionDialog 风格）。
-Future<void> showUuAuthDialog(BuildContext context,
-    {bool initialRegister = false}) async {
-  bool isRegister = initialRegister;
+/// 弹窗：账号登录（仅支持服务端管理员创建的账号，不开放客户端注册）。
+Future<void> showUuAuthDialog(BuildContext context) async {
   final userCtrl = TextEditingController(
     text: gFFI.accountSyncModel.username.value,
   );
   final passCtrl = TextEditingController();
-  final confirmCtrl = TextEditingController();
   String? errorText;
   bool busy = false;
 
@@ -46,17 +43,11 @@ Future<void> showUuAuthDialog(BuildContext context,
               setModalState(() => errorText = '账号密码长度至少为 6 位');
               return;
             }
-            if (isRegister && p != confirmCtrl.text) {
-              setModalState(() => errorText = '两次输入的密码不一致');
-              return;
-            }
             setModalState(() {
               busy = true;
               errorText = null;
             });
-            final err = isRegister
-                ? await gFFI.accountSyncModel.register(u, p)
-                : await gFFI.accountSyncModel.login(u, p);
+            final err = await gFFI.accountSyncModel.login(u, p);
             if (!ctx.mounted) return;
             if (err != null) {
               setModalState(() {
@@ -66,13 +57,13 @@ Future<void> showUuAuthDialog(BuildContext context,
               return;
             }
             Navigator.of(dialogContext).pop();
-            showToast(isRegister ? '注册成功，已自动同步设备列表' : '登录成功，已自动同步设备列表');
+            showToast('登录成功，已自动同步设备列表');
           }
 
           return UuDialogFrame(
-            title: isRegister ? '注册同步账号' : '登录同步账号',
-            subtitle: '登录后多端自动同步设备列表，服务端不保存设备验证密码；未登录仍可正常使用中转服务。',
-            confirmLabel: isRegister ? '注册并同步' : '登录并同步',
+            title: '登录同步账号',
+            subtitle: '账号由服务端管理员统一创建；登录后多端自动同步设备列表，服务端不保存设备验证密码，未登录仍可正常使用中转服务。',
+            confirmLabel: '登录并同步',
             busy: busy,
             onCancel: () => Navigator.of(dialogContext).pop(),
             onConfirm: submit,
@@ -80,38 +71,6 @@ Future<void> showUuAuthDialog(BuildContext context,
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(4),
-                  decoration: BoxDecoration(
-                    color: UuColors.fieldFill,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _SegmentButton(
-                          label: '登录',
-                          active: !isRegister,
-                          onTap: () => setModalState(() {
-                            isRegister = false;
-                            errorText = null;
-                          }),
-                        ),
-                      ),
-                      Expanded(
-                        child: _SegmentButton(
-                          label: '注册',
-                          active: isRegister,
-                          onTap: () => setModalState(() {
-                            isRegister = true;
-                            errorText = null;
-                          }),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 14),
                 const Text(
                   '账号',
                   style: TextStyle(
@@ -124,7 +83,7 @@ Future<void> showUuAuthDialog(BuildContext context,
                 TextField(
                   controller: userCtrl,
                   autofocus: true,
-                  decoration: uuDialogInputDecoration(hint: '输入 3-64 位用户名'),
+                  decoration: uuDialogInputDecoration(hint: '输入服务端分配的用户名'),
                   textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 12),
@@ -140,44 +99,30 @@ Future<void> showUuAuthDialog(BuildContext context,
                 TextField(
                   controller: passCtrl,
                   obscureText: true,
-                  decoration: uuDialogInputDecoration(hint: '至少 6 位密码'),
-                  textInputAction:
-                      isRegister ? TextInputAction.next : TextInputAction.done,
+                  decoration: uuDialogInputDecoration(hint: '输入账号密码'),
+                  textInputAction: TextInputAction.done,
                   onSubmitted: (_) {
-                    if (!isRegister && !busy) submit();
+                    if (!busy) submit();
                   },
                 ),
-                if (isRegister) ...[
-                  const SizedBox(height: 12),
-                  const Text(
-                    '确认密码',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: UuColors.secondary,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: confirmCtrl,
-                    obscureText: true,
-                    decoration: uuDialogInputDecoration(hint: '再次输入账号密码'),
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) {
-                      if (!busy) submit();
-                    },
-                  ),
-                ],
                 if (errorText != null) ...[
                   const SizedBox(height: 10),
                   Text(
                     errorText!,
                     style: const TextStyle(
                       fontSize: 12,
-                      color: UuColors.error,
+                      color: UuColors.danger,
                     ),
                   ),
                 ],
+                const SizedBox(height: 10),
+                const Text(
+                  '如需新账号，请联系管理员在服务端执行 rustdesk-utils account add 创建。',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: UuColors.secondary,
+                  ),
+                ),
               ],
             ),
           );
@@ -185,9 +130,9 @@ Future<void> showUuAuthDialog(BuildContext context,
       );
     },
   );
+
   userCtrl.dispose();
   passCtrl.dispose();
-  confirmCtrl.dispose();
 }
 
 /// 弹窗：连接新设备（输入 ID 与可选备注，验证密码由本地连接流程输入，绝不上传服务端）。
@@ -213,7 +158,7 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
             if (gFFI.accountSyncModel.isLoggedIn) {
               gFFI.accountSyncModel.syncPeer(cleanId, deviceName: alias);
             }
-            connect(context, cleanId);
+            gFFI.accountSyncModel.connectToDevice(context, cleanId);
           }
 
           return UuDialogFrame(
@@ -454,17 +399,26 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
   Widget _buildBrandHeader(BuildContext context) {
     return Row(
       children: [
-        Container(
-          width: 30,
-          height: 30,
-          decoration: BoxDecoration(
-            color: UuColors.blue,
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: const Icon(
-            Icons.desktop_windows_rounded,
-            size: 16,
-            color: Colors.white,
+        ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: Image.asset(
+            'assets/logo.png',
+            width: 32,
+            height: 32,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: UuColors.blue,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: const Icon(
+                Icons.desktop_windows_rounded,
+                size: 17,
+                color: Colors.white,
+              ),
+            ),
           ),
         ),
         const SizedBox(width: 9),
@@ -799,6 +753,56 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                       ),
                     ],
                   ),
+                  const SizedBox(height: 10),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: UuColors.page,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: UuColors.border),
+                    ),
+                    child: Row(
+                      children: [
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '同账号免密登录本机',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: UuColors.ink,
+                                ),
+                              ),
+                              SizedBox(height: 1),
+                              Text(
+                                '允许同一账号的其他设备免输设备密码连接本机',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: UuColors.secondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Transform.scale(
+                          scale: 0.82,
+                          child: Switch(
+                            value: sync.allowSameAccountPasswordless.value,
+                            activeColor: UuColors.blue,
+                            onChanged: (val) async {
+                              await sync.setAllowSameAccountPasswordless(val);
+                              showToast(val
+                                  ? '已开启同账号免密远程登录本机'
+                                  : '已关闭同账号免密远程登录本机');
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ],
               )
             : Column(
@@ -856,7 +860,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: const Text(
-                        '登录 / 注册账号',
+                        '登录账号',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 12,
@@ -1003,6 +1007,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
           online: d.online,
           synced: true,
           recent: false,
+          allowSameAccountPasswordless: d.allowSameAccountPasswordless,
         );
       }
     }
@@ -1305,7 +1310,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
   Widget _buildDeviceRow(BuildContext context, _DisplayDevice dev) {
     final displayId = formatUuPeerId(dev.id);
     return InkWell(
-      onTap: () => connect(context, dev.id),
+      onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
       hoverColor: const Color(0xFFF8FAFD),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -1351,6 +1356,25 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                           ),
                         ),
                       ],
+                      if (dev.allowSameAccountPasswordless) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: UuColors.successTint,
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: const Text(
+                            '免密',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: UuColors.success,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(height: 3),
@@ -1374,7 +1398,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
             const SizedBox(width: 10),
             InkWell(
               borderRadius: BorderRadius.circular(8),
-              onTap: () => connect(context, dev.id),
+              onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -1465,6 +1489,7 @@ class _DisplayDevice {
   final bool online;
   final bool synced;
   final bool recent;
+  final bool allowSameAccountPasswordless;
 
   const _DisplayDevice({
     required this.id,
@@ -1473,6 +1498,7 @@ class _DisplayDevice {
     required this.online,
     required this.synced,
     required this.recent,
+    this.allowSameAccountPasswordless = false,
   });
 
   _DisplayDevice copyWith({
@@ -1481,6 +1507,7 @@ class _DisplayDevice {
     bool? online,
     bool? synced,
     bool? recent,
+    bool? allowSameAccountPasswordless,
   }) {
     return _DisplayDevice(
       id: id,
@@ -1489,6 +1516,8 @@ class _DisplayDevice {
       online: online ?? this.online,
       synced: synced ?? this.synced,
       recent: recent ?? this.recent,
+      allowSameAccountPasswordless:
+          allowSameAccountPasswordless ?? this.allowSameAccountPasswordless,
     );
   }
 }

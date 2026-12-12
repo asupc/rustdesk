@@ -2124,8 +2124,12 @@ impl Connection<'_> {
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        if !platform_additions.is_empty() {
-            pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
+        {
+            platform_additions.insert("uu_max_fps".into(), json!(super::video_qos::MAX_FPS));
+            if !platform_additions.is_empty() {
+                pi.platform_additions =
+                    serde_json::to_string(&platform_additions).unwrap_or("".into());
+            }
         }
 
         if self.is_port_forward() {
@@ -2673,6 +2677,88 @@ impl Connection<'_> {
         constant_time_eq(&hasher2.finalize()[..], &self.lr.password[..])
     }
 
+    async fn verify_same_account_ticket(&self, ticket: &str, requester_peer_id: &str) -> bool {
+        if Config::get_option(keys::OPTION_ALLOW_SAME_ACCOUNT_PASSWORDLESS) != "Y" {
+            return false;
+        }
+        let access_token = config::LocalConfig::get_option("access_token");
+        let access_token = access_token.trim();
+        if access_token.is_empty() {
+            return false;
+        }
+        let mut api_base = crate::get_api_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+        );
+        if api_base.trim().is_empty() {
+            let custom = Config::get_option("custom-rendezvous-server");
+            let custom = custom.trim();
+            if !custom.is_empty() {
+                let host = custom
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !host.is_empty() {
+                    api_base = format!("http://{}:21114", host);
+                }
+            }
+        }
+        let api_base = api_base.trim().trim_end_matches('/');
+        if api_base.is_empty() {
+            return false;
+        }
+        let url = format!("{}/api/account/verify-same-account-ticket", api_base);
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("Failed to build HTTP client for same-account ticket: {}", e);
+                return false;
+            }
+        };
+        let payload = serde_json::json!({
+            "ticket": ticket.trim(),
+            "target_peer_id": Config::get_id(),
+            "requester_peer_id": requester_peer_id.trim(),
+        });
+        match client
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(body) => body
+                        .get("authorized")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    Err(_) => false,
+                }
+            }
+            Ok(resp) => {
+                log::info!(
+                    "Same-account passwordless ticket rejected with status {}",
+                    resp.status()
+                );
+                false
+            }
+            Err(e) => {
+                log::warn!("Failed to verify same-account ticket: {}", e);
+                false
+            }
+        }
+    }
+
     fn validate_password_plain(&self, password: &str) -> bool {
         if password.is_empty() {
             return false;
@@ -3184,6 +3270,24 @@ impl Connection<'_> {
             let allow_logon_screen_password =
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
+
+            if let Some(ticket) = std::str::from_utf8(&lr.password)
+                .ok()
+                .and_then(|s| s.strip_prefix(crate::client::SAME_ACCOUNT_TICKET_PREFIX))
+            {
+                if self.verify_same_account_ticket(ticket, &lr.my_id).await {
+                    if !self.send_logon_response_and_keep_alive().await {
+                        return false;
+                    }
+                    self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+                    return true;
+                } else {
+                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
+                        .await;
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    return true;
+                }
+            }
 
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()

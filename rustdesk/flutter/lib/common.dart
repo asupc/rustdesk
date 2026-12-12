@@ -1615,7 +1615,10 @@ String translate(String name) {
 // sciter: Does not have the function, but it should be kept the same.
 bool option2bool(String option, String value) {
   bool res;
-  if (option.startsWith("enable-")) {
+  if (option == kOptionAllowRemoteConfigModification) {
+    // 默认允许远程会话中修改本机 RustDesk 设置，除非显式关闭为 "N"
+    res = value != "N";
+  } else if (option.startsWith("enable-")) {
     res = value != "N";
   } else if (option.startsWith("allow-") ||
       option == kOptionStopService ||
@@ -1631,7 +1634,9 @@ bool option2bool(String option, String value) {
 
 String bool2option(String option, bool b) {
   String res;
-  if (option.startsWith('enable-') &&
+  if (option == kOptionAllowRemoteConfigModification) {
+    res = b ? 'Y' : 'N';
+  } else if (option.startsWith('enable-') &&
       option != kOptionEnableUdpPunch &&
       option != kOptionEnableIpv6Punch &&
       option != kOptionEnableWebrtc) {

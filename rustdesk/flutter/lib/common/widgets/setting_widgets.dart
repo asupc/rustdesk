@@ -143,6 +143,28 @@ customImageQualityWidget(
                     ))
               ],
             )),
+      if (showFps)
+        Obx(() => Padding(
+              padding: const EdgeInsets.only(top: 6, bottom: 4),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [30, 60, 90, 120, 144].map((presetFps) {
+                  final selected = fpsValue.value.round() == presetFps;
+                  return ChoiceChip(
+                    label: Text('$presetFps FPS'),
+                    selected: selected,
+                    onSelected: setFps == null
+                        ? null
+                        : (_) {
+                            final v = presetFps.toDouble();
+                            fpsValue.value = v;
+                            debouncerFps.value = v;
+                          },
+                  );
+                }).toList(),
+              ),
+            )),
     ],
   );
 }

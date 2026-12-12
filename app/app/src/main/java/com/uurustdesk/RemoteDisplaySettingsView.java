@@ -26,7 +26,7 @@ final class RemoteDisplaySettingsView extends LinearLayout {
     private static final int ACCENT = 0xFF3A7BFC;
     private static final int CARD = 0xE5626269;
     private static final int SECONDARY = 0x99FFFFFF;
-    private static final int[] FRAME_RATES = {30, 60, 90, 144};
+    private static final int[] FRAME_RATES = {30, 60, 90, 120, 144};
     private static final String[] PRESETS = {"auto", "hd", "ultra", "original"};
     private static final String[] PRESET_LABELS = {"自动", "高清", "超清", "原画"};
     private static final int[] BITRATE_STEPS = {0, 19, 35, 45, 49, 50, 55, 60, 65};
@@ -55,7 +55,7 @@ final class RemoteDisplaySettingsView extends LinearLayout {
         for (int i = 0; i < FRAME_RATES.length; i++) {
             if (FRAME_RATES[i] == fps) selectedFps = i;
         }
-        addTabs(this, new String[]{"30 帧", "60 帧", "90 帧", "144 帧"}, selectedFps,
+        addTabs(this, new String[]{"30 帧", "60 帧", "90 帧", "120 帧", "144 帧"}, selectedFps,
                 i -> supported && FRAME_RATES[i] <= maxFps,
                 i -> actions.setDisplaySetting("picture_fps", "", FRAME_RATES[i]), CARD);
         TextView frameHint = text(supported ? "当前 " + fps + " 帧 · 最高支持 " + maxFps + " 帧"

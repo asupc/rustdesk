@@ -19,10 +19,9 @@ use tower_http::cors::CorsLayer;
 
 const DEFAULT_REG_TIMEOUT_MS: i64 = 30_000;
 const JWT_EXPIRATION_DAYS: i64 = 30;
-const MIN_USERNAME_LEN: usize = 3;
-const MAX_USERNAME_LEN: usize = 64;
-const MIN_PASSWORD_LEN: usize = 6;
-const MAX_PASSWORD_LEN: usize = 128;
+const SAME_ACCOUNT_TICKET_TTL_SECS: i64 = 60;
+const SAME_ACCOUNT_TICKET_PURPOSE: &str = "same_account_login";
+const MAX_KEYMAP_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 struct ApiState {
@@ -34,6 +33,16 @@ struct ApiState {
 struct Claims {
     sub: String,
     username: String,
+    exp: usize,
+    iat: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SameAccountTicketClaims {
+    sub: String,
+    target_peer_id: String,
+    requester_peer_id: String,
+    purpose: String,
     exp: usize,
     iat: usize,
 }
@@ -78,20 +87,6 @@ struct DeviceInfoPayload {
 }
 
 #[derive(Debug, Deserialize)]
-struct RegisterPayload {
-    username: String,
-    password: String,
-    #[serde(default)]
-    display_name: String,
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    platform: String,
-    #[serde(default, rename = "deviceInfo")]
-    device_info: Option<DeviceInfoPayload>,
-}
-
-#[derive(Debug, Deserialize)]
 struct LoginPayload {
     username: String,
     password: String,
@@ -101,6 +96,8 @@ struct LoginPayload {
     platform: String,
     #[serde(default, rename = "deviceInfo")]
     device_info: Option<DeviceInfoPayload>,
+    #[serde(default)]
+    allow_same_account_passwordless: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +110,8 @@ struct CurrentUserPayload {
     platform: String,
     #[serde(default)]
     hostname: String,
+    #[serde(default)]
+    allow_same_account_passwordless: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +127,8 @@ struct SyncDeviceItem {
     hostname: String,
     #[serde(default)]
     username: String,
+    #[serde(default)]
+    allow_same_account_passwordless: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +146,32 @@ struct SyncDevicesPayload {
     #[serde(default)]
     username: String,
     #[serde(default)]
+    allow_same_account_passwordless: Option<bool>,
+    #[serde(default)]
     devices: Vec<SyncDeviceItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueSameAccountTicketPayload {
+    target_peer_id: String,
+    #[serde(default)]
+    requester_peer_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifySameAccountTicketPayload {
+    ticket: String,
+    target_peer_id: String,
+    #[serde(default)]
+    requester_peer_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncKeymapsPayload {
+    #[serde(default)]
+    plans: Option<Value>,
+    #[serde(default)]
+    selections: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +190,7 @@ struct SyncedDeviceResponse {
     hostname: String,
     username: String,
     online: bool,
+    allow_same_account_passwordless: bool,
     updated_at: String,
 }
 
@@ -215,18 +242,28 @@ fn normalize_peer_id(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn validate_credentials(username: &str, password: &str) -> Result<(), &'static str> {
-    let username = username.trim();
-    if username.len() < MIN_USERNAME_LEN || username.len() > MAX_USERNAME_LEN {
-        return Err("用户名长度需在 3 到 64 个字符之间");
-    }
-    if username.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("用户名不能包含空白或控制字符");
-    }
-    if password.len() < MIN_PASSWORD_LEN || password.len() > MAX_PASSWORD_LEN {
-        return Err("账号密码长度需在 6 到 128 个字符之间");
-    }
-    Ok(())
+fn issue_same_account_ticket(
+    account_id: &str,
+    target_peer_id: &str,
+    requester_peer_id: &str,
+    secret: &str,
+) -> Result<String, String> {
+    let now = Utc::now();
+    let exp = (now + Duration::seconds(SAME_ACCOUNT_TICKET_TTL_SECS)).timestamp();
+    let claims = SameAccountTicketClaims {
+        sub: account_id.to_owned(),
+        target_peer_id: target_peer_id.to_owned(),
+        requester_peer_id: requester_peer_id.to_owned(),
+        purpose: SAME_ACCOUNT_TICKET_PURPOSE.to_owned(),
+        exp: usize::try_from(exp).unwrap_or(usize::MAX),
+        iat: usize::try_from(now.timestamp()).unwrap_or(0),
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|err| format!("Failed to sign same-account ticket: {err}"))
 }
 
 fn issue_token(account: &AccountRecord, secret: &str) -> Result<String, String> {
@@ -289,6 +326,7 @@ async fn bind_device_if_present(
     platform: &str,
     hostname: &str,
     device_username: &str,
+    allow_same_account_passwordless: Option<bool>,
 ) {
     let peer_id = normalize_peer_id(raw_id);
     if peer_id.is_empty() || peer_id.len() > crate::peer::MAX_PEER_ID_LEN {
@@ -309,6 +347,7 @@ async fn bind_device_if_present(
             platform.trim(),
             hostname.trim(),
             device_username.trim(),
+            allow_same_account_passwordless,
         )
         .await
     {
@@ -340,80 +379,18 @@ async fn build_device_responses(
             hostname: rec.hostname,
             username: rec.device_username,
             online,
+            allow_same_account_passwordless: rec.allow_same_account_passwordless,
             updated_at: rec.updated_at,
         });
     }
     devices
 }
 
-async fn handle_register(
-    Extension(state): Extension<ApiState>,
-    Json(payload): Json<RegisterPayload>,
-) -> Response {
-    let username = payload.username.trim().to_owned();
-    if let Err(msg) = validate_credentials(&username, &payload.password) {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    match state.pm.db.get_account_by_username(&username).await {
-        Ok(Some(_)) => return json_error(StatusCode::CONFLICT, "该账号已存在"),
-        Ok(None) => {}
-        Err(err) => {
-            log::error!("Failed to query account: {}", err);
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误");
-        }
-    }
-    let password_hash = match bcrypt::hash(&payload.password, bcrypt::DEFAULT_COST) {
-        Ok(h) => h,
-        Err(err) => {
-            log::error!("Failed to hash password: {}", err);
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "密码加密失败");
-        }
-    };
-    let display_name = if payload.display_name.trim().is_empty() {
-        username.clone()
-    } else {
-        payload.display_name.trim().to_owned()
-    };
-    let account = match state
-        .pm
-        .db
-        .create_account(&username, &password_hash, &display_name)
-        .await
-    {
-        Ok(acc) => acc,
-        Err(err) => {
-            log::error!("Failed to create account: {}", err);
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "创建账号失败");
-        }
-    };
-
-    if !payload.id.trim().is_empty() {
-        let (name, os, dev_user) = match payload.device_info {
-            Some(info) => (info.name, info.os, info.username),
-            None => (String::new(), payload.platform.clone(), String::new()),
-        };
-        let platform = if !payload.platform.trim().is_empty() {
-            payload.platform.as_str()
-        } else {
-            os.as_str()
-        };
-        bind_device_if_present(&state, &account.id, &payload.id, &name, platform, &name, &dev_user)
-            .await;
-    }
-
-    let token = match issue_token(&account, &state.jwt_secret) {
-        Ok(t) => t,
-        Err(err) => {
-            log::error!("{}", err);
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "签发登录凭证失败");
-        }
-    };
-    Json(json!({
-        "type": "access_token",
-        "access_token": token,
-        "user": UserResponse::from(&account),
-    }))
-    .into_response()
+async fn handle_register() -> Response {
+    json_error(
+        StatusCode::FORBIDDEN,
+        "服务端已关闭公开注册，请联系管理员在服务端使用 rustdesk-utils account add 添加账号",
+    )
 }
 
 async fn handle_login(
@@ -447,7 +424,7 @@ async fn handle_login(
         } else {
             os.as_str()
         };
-        bind_device_if_present(&state, &account.id, &payload.id, &name, platform, &name, &dev_user)
+        bind_device_if_present(&state, &account.id, &payload.id, &name, platform, &name, &dev_user, payload.allow_same_account_passwordless)
             .await;
     }
 
@@ -485,6 +462,7 @@ async fn handle_current_user(
                 &body.platform,
                 &body.hostname,
                 "",
+                body.allow_same_account_passwordless,
             )
             .await;
         }
@@ -543,6 +521,7 @@ async fn handle_sync_devices(
             &payload.platform,
             &payload.hostname,
             &payload.username,
+            payload.allow_same_account_passwordless,
         )
         .await;
     }
@@ -561,6 +540,7 @@ async fn handle_sync_devices(
             &item.platform,
             &item.hostname,
             &item.username,
+            item.allow_same_account_passwordless,
         )
         .await;
     }
@@ -625,6 +605,190 @@ async fn handle_delete_device(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "移除设备失败");
     }
     Json(json!({ "status": "ok", "id": peer_id })).into_response()
+}
+
+async fn handle_issue_same_account_ticket(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<IssueSameAccountTicketPayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let target_peer_id = normalize_peer_id(&payload.target_peer_id);
+    if target_peer_id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "无效的目标设备 ID");
+    }
+    let requester_peer_id = normalize_peer_id(&payload.requester_peer_id);
+    match state
+        .pm
+        .db
+        .get_account_device(&account.id, &target_peer_id)
+        .await
+    {
+        Ok(Some(device)) if device.allow_same_account_passwordless => {}
+        Ok(Some(_)) => {
+            return json_error(StatusCode::FORBIDDEN, "目标设备未开启同账号免密远程登录");
+        }
+        Ok(None) => {
+            return json_error(StatusCode::FORBIDDEN, "目标设备未绑定当前账号");
+        }
+        Err(err) => {
+            log::error!("Failed to query account device for ticket: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误");
+        }
+    }
+    match issue_same_account_ticket(
+        &account.id,
+        &target_peer_id,
+        &requester_peer_id,
+        &state.jwt_secret,
+    ) {
+        Ok(ticket) => Json(json!({
+            "ticket": ticket,
+            "expires_in": SAME_ACCOUNT_TICKET_TTL_SECS,
+        }))
+        .into_response(),
+        Err(err) => {
+            log::error!("{}", err);
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "签发免密票据失败")
+        }
+    }
+}
+
+async fn handle_verify_same_account_ticket(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<VerifySameAccountTicketPayload>,
+) -> Response {
+    let host_account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let target_peer_id = normalize_peer_id(&payload.target_peer_id);
+    if target_peer_id.is_empty() || payload.ticket.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "参数不完整");
+    }
+    let validation = Validation::new(Algorithm::HS256);
+    let decoded = match decode::<SameAccountTicketClaims>(
+        payload.ticket.trim(),
+        &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
+        &validation,
+    ) {
+        Ok(data) => data.claims,
+        Err(_) => {
+            return json_error(StatusCode::FORBIDDEN, "免密票据无效或已过期");
+        }
+    };
+    if decoded.purpose != SAME_ACCOUNT_TICKET_PURPOSE
+        || decoded.sub != host_account.id
+        || decoded.target_peer_id != target_peer_id
+    {
+        return json_error(StatusCode::FORBIDDEN, "免密票据与当前账号或设备不匹配");
+    }
+    let requester_peer_id = normalize_peer_id(&payload.requester_peer_id);
+    if !decoded.requester_peer_id.is_empty()
+        && !requester_peer_id.is_empty()
+        && decoded.requester_peer_id != requester_peer_id
+    {
+        return json_error(StatusCode::FORBIDDEN, "免密票据与发起端设备不匹配");
+    }
+    match state
+        .pm
+        .db
+        .get_account_device(&host_account.id, &target_peer_id)
+        .await
+    {
+        Ok(Some(device)) if device.allow_same_account_passwordless => Json(json!({
+            "authorized": true,
+            "account": host_account.username,
+        }))
+        .into_response(),
+        Ok(_) => json_error(StatusCode::FORBIDDEN, "当前设备未开启同账号免密登录"),
+        Err(err) => {
+            log::error!("Failed to verify account device for ticket: {}", err);
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误")
+        }
+    }
+}
+
+async fn handle_get_keymaps(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    match state.pm.db.get_account_keymap(&account.id).await {
+        Ok(Some(rec)) => {
+            let plans: Value = serde_json::from_str(&rec.plans_json).unwrap_or_else(|_| json!([]));
+            let selections: Value =
+                serde_json::from_str(&rec.selections_json).unwrap_or_else(|_| json!({}));
+            Json(json!({
+                "plans": plans,
+                "selections": selections,
+                "updated_at": rec.updated_at,
+            }))
+            .into_response()
+        }
+        Ok(None) => Json(json!({
+            "plans": [],
+            "selections": {},
+            "updated_at": "",
+        }))
+        .into_response(),
+        Err(err) => {
+            log::error!("Failed to load account keymaps: {}", err);
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取按键映射失败")
+        }
+    }
+}
+
+async fn handle_put_keymaps(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<SyncKeymapsPayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let plans_val = payload.plans.unwrap_or_else(|| json!([]));
+    if !plans_val.is_array() {
+        return json_error(StatusCode::BAD_REQUEST, "按键映射方案格式无效");
+    }
+    let selections_val = payload.selections.unwrap_or_else(|| json!({}));
+    if !selections_val.is_object() {
+        return json_error(StatusCode::BAD_REQUEST, "设备默认方案映射格式无效");
+    }
+    let plans_json = match serde_json::to_string(&plans_val) {
+        Ok(s) => s,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "按键映射序列化失败"),
+    };
+    let selections_json = match serde_json::to_string(&selections_val) {
+        Ok(s) => s,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "设备选择序列化失败"),
+    };
+    if plans_json.len() + selections_json.len() > MAX_KEYMAP_PAYLOAD_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "按键映射数据超出大小限制");
+    }
+    if let Err(err) = state
+        .pm
+        .db
+        .upsert_account_keymap(&account.id, &plans_json, &selections_json)
+        .await
+    {
+        log::error!("Failed to save account keymaps: {}", err);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存按键映射失败");
+    }
+    Json(json!({
+        "status": "ok",
+        "plans": plans_val,
+        "selections": selections_val,
+    }))
+    .into_response()
 }
 
 // --- RustDesk Address Book compatibility endpoints (strictly without storing passwords) ---
@@ -702,6 +866,7 @@ async fn handle_ab_peer_upsert(
         &payload.platform,
         &payload.hostname,
         &payload.username,
+        None,
     )
     .await;
     Json(json!({ "status": "ok" })).into_response()
@@ -789,7 +954,7 @@ async fn handle_ab_legacy_post(
                     .unwrap_or_default();
                 // Intentionally ignore password/hash fields: server never stores device passwords.
                 let name = if !alias.trim().is_empty() { alias } else { hostname };
-                bind_device_if_present(&state, &account.id, id, name, platform, hostname, username)
+                bind_device_if_present(&state, &account.id, id, name, platform, hostname, username, None)
                     .await;
             }
         }
@@ -813,6 +978,20 @@ fn build_router(state: ApiState) -> Router {
         .route(
             "/api/account/devices/:peer_id",
             put(handle_rename_device).delete(handle_delete_device),
+        )
+        .route(
+            "/api/account/same-account-ticket",
+            post(handle_issue_same_account_ticket),
+        )
+        .route(
+            "/api/account/verify-same-account-ticket",
+            post(handle_verify_same_account_ticket),
+        )
+        .route(
+            "/api/account/keymaps",
+            get(handle_get_keymaps)
+                .put(handle_put_keymaps)
+                .post(handle_put_keymaps),
         )
         .route("/api/ab/personal", get(handle_ab_personal))
         .route("/api/ab/peers", post(handle_ab_peers))

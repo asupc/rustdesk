@@ -61,6 +61,14 @@ pub struct AccountDeviceRecord {
     pub platform: String,
     pub hostname: String,
     pub device_username: String,
+    pub allow_same_account_passwordless: bool,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, sqlx::FromRow)]
+pub struct AccountKeymapRecord {
+    pub plans_json: String,
+    pub selections_json: String,
     pub updated_at: String,
 }
 
@@ -124,14 +132,27 @@ impl Database {
                 platform varchar(64) not null default '',
                 hostname varchar(255) not null default '',
                 device_username varchar(255) not null default '',
+                allow_same_account_passwordless integer not null default 0,
                 updated_at datetime not null default(current_timestamp),
                 primary key (account_id, peer_id)
             );
             create index if not exists index_account_device_account on account_device (account_id);
+            create table if not exists account_keymap (
+                account_id varchar(64) primary key not null,
+                plans_json text not null default '[]',
+                selections_json text not null default '{}',
+                updated_at datetime not null default(current_timestamp)
+            );
         ",
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        // Safe migration for existing databases created before allow_same_account_passwordless.
+        let _ = sqlx::query(
+            "alter table account_device add column allow_same_account_passwordless integer not null default 0",
+        )
+        .execute(self.pool.get().await?.deref_mut())
+        .await;
         Ok(())
     }
 
@@ -229,6 +250,49 @@ impl Database {
         Ok(row)
     }
 
+    pub async fn list_accounts(&self) -> ResultType<Vec<AccountRecord>> {
+        let rows = sqlx::query_as::<_, AccountRecord>(
+            "select id, username, password_hash, display_name from account order by username asc",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_account_password(
+        &self,
+        username: &str,
+        password_hash: &str,
+    ) -> ResultType<bool> {
+        let res = sqlx::query(
+            "update account set password_hash = ?, updated_at = current_timestamp where username = ?",
+        )
+        .bind(password_hash)
+        .bind(username)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_account_by_username(&self, username: &str) -> ResultType<bool> {
+        let Some(account) = self.get_account_by_username(username).await? else {
+            return Ok(false);
+        };
+        let _ = sqlx::query("delete from account_device where account_id = ?")
+            .bind(&account.id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        let _ = sqlx::query("delete from account_keymap where account_id = ?")
+            .bind(&account.id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        let res = sqlx::query("delete from account where id = ?")
+            .bind(&account.id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn upsert_account_device(
         &self,
         account_id: &str,
@@ -237,15 +301,27 @@ impl Database {
         platform: &str,
         hostname: &str,
         device_username: &str,
+        allow_same_account_passwordless: Option<bool>,
     ) -> ResultType<()> {
+        let insert_allow: i64 = if allow_same_account_passwordless == Some(true) {
+            1
+        } else {
+            0
+        };
+        let update_allow: i64 = match allow_same_account_passwordless {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
         sqlx::query(
-            "insert into account_device(account_id, peer_id, device_name, platform, hostname, device_username, updated_at)
-             values(?, ?, ?, ?, ?, ?, current_timestamp)
+            "insert into account_device(account_id, peer_id, device_name, platform, hostname, device_username, allow_same_account_passwordless, updated_at)
+             values(?, ?, ?, ?, ?, ?, ?, current_timestamp)
              on conflict(account_id, peer_id) do update set
                 device_name = case when excluded.device_name != '' then excluded.device_name else account_device.device_name end,
                 platform = case when excluded.platform != '' then excluded.platform else account_device.platform end,
                 hostname = case when excluded.hostname != '' then excluded.hostname else account_device.hostname end,
                 device_username = case when excluded.device_username != '' then excluded.device_username else account_device.device_username end,
+                allow_same_account_passwordless = case when ? >= 0 then ? else account_device.allow_same_account_passwordless end,
                 updated_at = current_timestamp",
         )
         .bind(account_id)
@@ -254,9 +330,29 @@ impl Database {
         .bind(platform)
         .bind(hostname)
         .bind(device_username)
+        .bind(insert_allow)
+        .bind(update_allow)
+        .bind(update_allow)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(())
+    }
+
+    pub async fn get_account_device(
+        &self,
+        account_id: &str,
+        peer_id: &str,
+    ) -> ResultType<Option<AccountDeviceRecord>> {
+        let row = sqlx::query_as::<_, AccountDeviceRecord>(
+            "select peer_id, device_name, platform, hostname, device_username,
+                    allow_same_account_passwordless, cast(updated_at as text) as updated_at
+             from account_device where account_id = ? and peer_id = ?",
+        )
+        .bind(account_id)
+        .bind(peer_id)
+        .fetch_optional(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(row)
     }
 
     pub async fn rename_account_device(
@@ -287,13 +383,50 @@ impl Database {
 
     pub async fn list_account_devices(&self, account_id: &str) -> ResultType<Vec<AccountDeviceRecord>> {
         let rows = sqlx::query_as::<_, AccountDeviceRecord>(
-            "select peer_id, device_name, platform, hostname, device_username, cast(updated_at as text) as updated_at
+            "select peer_id, device_name, platform, hostname, device_username,
+                    allow_same_account_passwordless, cast(updated_at as text) as updated_at
              from account_device where account_id = ? order by updated_at desc, peer_id asc",
         )
         .bind(account_id)
         .fetch_all(self.pool.get().await?.deref_mut())
         .await?;
         Ok(rows)
+    }
+
+    pub async fn get_account_keymap(
+        &self,
+        account_id: &str,
+    ) -> ResultType<Option<AccountKeymapRecord>> {
+        let row = sqlx::query_as::<_, AccountKeymapRecord>(
+            "select plans_json, selections_json, cast(updated_at as text) as updated_at
+             from account_keymap where account_id = ?",
+        )
+        .bind(account_id)
+        .fetch_optional(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn upsert_account_keymap(
+        &self,
+        account_id: &str,
+        plans_json: &str,
+        selections_json: &str,
+    ) -> ResultType<()> {
+        sqlx::query(
+            "insert into account_keymap(account_id, plans_json, selections_json, updated_at)
+             values(?, ?, ?, current_timestamp)
+             on conflict(account_id) do update set
+                plans_json = excluded.plans_json,
+                selections_json = excluded.selections_json,
+                updated_at = current_timestamp",
+        )
+        .bind(account_id)
+        .bind(plans_json)
+        .bind(selections_json)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(())
     }
 }
 

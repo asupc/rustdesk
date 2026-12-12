@@ -438,6 +438,73 @@ final class KeyMappingPlan {
     }
 
     static final class Store {
+        private static volatile Runnable onSyncChanged;
+
+        static void setOnSyncChanged(Runnable callback) {
+            onSyncChanged = callback;
+        }
+
+        static String exportLocalPlansJson(Context context) {
+            SharedPreferences prefs = context.getSharedPreferences("key_mapping", Context.MODE_PRIVATE);
+            return prefs.getString("plans", "[]");
+        }
+
+        static String exportLocalSelectionsJson(Context context) {
+            SharedPreferences prefs = context.getSharedPreferences("key_mapping", Context.MODE_PRIVATE);
+            JSONObject selections = new JSONObject();
+            for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                String key = entry.getKey();
+                if (key != null && key.startsWith("selected.") && entry.getValue() instanceof String value) {
+                    try {
+                        selections.put(key.substring("selected.".length()), value);
+                    } catch (JSONException ignored) {}
+                }
+            }
+            return selections.toString();
+        }
+
+        static int mergeRemoteKeymaps(Context context, JSONArray remotePlans, JSONObject remoteSelections) {
+            SharedPreferences prefs = context.getSharedPreferences("key_mapping", Context.MODE_PRIVATE);
+            java.util.LinkedHashMap<String, JSONObject> byId = new java.util.LinkedHashMap<>();
+            try {
+                JSONArray local = new JSONArray(prefs.getString("plans", "[]"));
+                for (int i = 0; i < local.length(); i++) {
+                    JSONObject item = local.optJSONObject(i);
+                    if (item == null) continue;
+                    String id = item.optString("id", "").trim();
+                    if (!id.isEmpty()) byId.put(id, item);
+                }
+            } catch (JSONException ignored) {}
+            if (remotePlans != null) {
+                for (int i = 0; i < remotePlans.length(); i++) {
+                    JSONObject item = remotePlans.optJSONObject(i);
+                    if (item == null) continue;
+                    String id = item.optString("id", "").trim();
+                    if (!id.isEmpty()) byId.put(id, item);
+                }
+            }
+            JSONArray merged = new JSONArray();
+            for (JSONObject obj : byId.values()) merged.put(obj);
+            SharedPreferences.Editor editor = prefs.edit().putString("plans", merged.toString());
+            if (remoteSelections != null) {
+                java.util.Iterator<String> keys = remoteSelections.keys();
+                while (keys.hasNext()) {
+                    String device = keys.next();
+                    String planId = remoteSelections.optString(device, "").trim();
+                    if (!device.isEmpty() && !planId.isEmpty()) {
+                        editor.putString("selected." + device, planId);
+                    }
+                }
+            }
+            editor.apply();
+            return merged.length();
+        }
+
+        private static void notifySyncChanged() {
+            Runnable cb = onSyncChanged;
+            if (cb != null) cb.run();
+        }
+
         private final SharedPreferences preferences;
         private final String selection;
         private final KeyMappingPlan builtin;
@@ -483,7 +550,7 @@ final class KeyMappingPlan {
             return null;
         }
 
-        void select(KeyMappingPlan plan) { preferences.edit().putString(selection, plan.id).apply(); }
+        void select(KeyMappingPlan plan) { preferences.edit().putString(selection, plan.id).apply(); notifySyncChanged(); }
 
         boolean save(KeyMappingPlan plan, boolean apply) {
             KeyMappingPlan existing = find(plan.id);
@@ -509,6 +576,7 @@ final class KeyMappingPlan {
                 editor.apply();
                 own.clear();
                 own.addAll(next);
+                notifySyncChanged();
                 return true;
             } catch (JSONException error) {
                 return false;

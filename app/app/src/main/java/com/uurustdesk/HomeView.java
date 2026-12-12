@@ -71,6 +71,7 @@ public final class HomeView extends LinearLayout {
     private final TextView accountActionBadge;
     private final TextView listHeading;
     private final Set<String> syncedPeerIds = new LinkedHashSet<>();
+    private final Set<String> passwordlessPeerIds = new LinkedHashSet<>();
 
     public HomeView(Context context, Actions actions) {
         super(context);
@@ -128,7 +129,7 @@ public final class HomeView extends LinearLayout {
         accountLabel.setMaxLines(1);
         accountLabel.setEllipsize(TextUtils.TruncateAt.END);
         accountBar.addView(accountLabel, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
-        accountActionBadge = label("登录 / 注册", 12, BLUE);
+        accountActionBadge = label("登录账号", 12, BLUE);
         accountActionBadge.setTypeface(MEDIUM);
         accountActionBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
         accountActionBadge.setBackground(shape(TINT, 8));
@@ -200,11 +201,11 @@ public final class HomeView extends LinearLayout {
             accountLabel.setText("未登录账号（免登录可用中转）");
             accountLabel.setTextColor(SECONDARY);
             accountLabel.setTypeface(Typeface.DEFAULT);
-            accountActionBadge.setText("登录 / 注册");
+            accountActionBadge.setText("登录账号");
             accountActionBadge.setTextColor(BLUE);
             accountActionBadge.setBackground(shape(TINT, 8));
             listHeading.setText("最近连接");
-            accountBar.setContentDescription("未登录账号，点击登录或注册以同步设备列表");
+            accountBar.setContentDescription("未登录账号，点击登录以同步设备列表与按键映射");
         }
     }
 
@@ -212,6 +213,13 @@ public final class HomeView extends LinearLayout {
         syncedPeerIds.clear();
         if (ids != null) {
             syncedPeerIds.addAll(ids);
+        }
+    }
+
+    void setPasswordlessPeerIds(Set<String> ids) {
+        passwordlessPeerIds.clear();
+        if (ids != null) {
+            passwordlessPeerIds.addAll(ids);
         }
     }
 
@@ -327,6 +335,7 @@ public final class HomeView extends LinearLayout {
         boolean synced = syncedPeerIds.contains(id);
         String detailText = hasName ? "设备 ID " + displayId : "设备 ID";
         if (synced) detailText += " · 账号同步";
+        if (passwordlessPeerIds.contains(id)) detailText += " · 同账号免密";
         TextView detail = label(detailText, 12, SECONDARY);
         detail.setMaxLines(1);
         detail.setEllipsize(TextUtils.TruncateAt.MIDDLE);

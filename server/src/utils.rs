@@ -14,7 +14,11 @@ fn print_help() {
 Available Commands:
     genkeypair                                   Generate a new keypair
     validatekeypair [public key] [secret key]    Validate an existing keypair
-    doctor [rustdesk-server]                     Check for server connection problems"
+    doctor [rustdesk-server]                     Check for server connection problems
+    account add <username> <password> [name]     Create an account on the server
+    account list                                 List all server accounts
+    account passwd <username> <new_password>     Reset an account password
+    account delete <username>                    Delete an account and its synced devices"
     );
     process::exit(0x0001);
 }
@@ -139,6 +143,106 @@ fn doctor(server_address_unclean: &str) {
     }
 }
 
+fn resolve_db_url() -> String {
+    env::var("DB_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "./db_v2.sqlite3".to_owned())
+}
+
+fn validate_account_credentials(username: &str, password: &str) -> ResultType<()> {
+    let username = username.trim();
+    if username.len() < 3 || username.len() > 64 {
+        bail!("Username length must be between 3 and 64 characters");
+    }
+    if username.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Username must not contain whitespace or control characters");
+    }
+    if password.len() < 6 || password.len() > 128 {
+        bail!("Password length must be between 6 and 128 characters");
+    }
+    Ok(())
+}
+
+fn handle_account_command(args: &[String]) -> ResultType<()> {
+    if args.is_empty() {
+        bail!("Missing account subcommand (add | list | passwd | delete)");
+    }
+    let db_url = resolve_db_url();
+    let rt = hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let sub = args[0].to_lowercase();
+    rt.block_on(async move {
+        let db = hbbs::database::Database::new(&db_url).await?;
+        match sub.as_str() {
+            "add" => {
+                if args.len() < 3 {
+                    bail!("Usage: rustdesk-utils account add <username> <password> [display_name]");
+                }
+                let username = args[1].trim();
+                let password = args[2].as_str();
+                validate_account_credentials(username, password)?;
+                if db.get_account_by_username(username).await?.is_some() {
+                    bail!("Account '{}' already exists", username);
+                }
+                let display_name = args
+                    .get(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(username);
+                let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)?;
+                let account = db.create_account(username, &hash, display_name).await?;
+                println!(
+                    "Account created: username={} display_name={} (db={})",
+                    account.username, account.display_name, db_url
+                );
+                Ok(())
+            }
+            "list" => {
+                let accounts = db.list_accounts().await?;
+                if accounts.is_empty() {
+                    println!("No accounts found in {}", db_url);
+                } else {
+                    for acc in accounts {
+                        println!("{}	{}", acc.username, acc.display_name);
+                    }
+                }
+                Ok(())
+            }
+            "passwd" => {
+                if args.len() < 3 {
+                    bail!("Usage: rustdesk-utils account passwd <username> <new_password>");
+                }
+                let username = args[1].trim();
+                let new_password = args[2].as_str();
+                validate_account_credentials(username, new_password)?;
+                let hash = bcrypt::hash(new_password, bcrypt::DEFAULT_COST)?;
+                if db.update_account_password(username, &hash).await? {
+                    println!("Password updated for account '{}'", username);
+                    Ok(())
+                } else {
+                    bail!("Account '{}' not found", username);
+                }
+            }
+            "delete" => {
+                if args.len() < 2 {
+                    bail!("Usage: rustdesk-utils account delete <username>");
+                }
+                let username = args[1].trim();
+                if db.delete_account_by_username(username).await? {
+                    println!("Deleted account '{}'", username);
+                    Ok(())
+                } else {
+                    bail!("Account '{}' not found", username);
+                }
+            }
+            _ => bail!("Unknown account subcommand '{}'. Use add | list | passwd | delete", sub),
+        }
+    })
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
     if args.len() <= 1 {
@@ -164,6 +268,12 @@ fn main() {
                 error_then_help("You must supply the rustdesk-server address");
             }
             doctor(args[2].as_str());
+        }
+        "account" => {
+            if let Err(e) = handle_account_command(&args[2..]) {
+                eprintln!("ERROR: {e}");
+                process::exit(0x0001);
+            }
         }
         _ => print_help(),
     }

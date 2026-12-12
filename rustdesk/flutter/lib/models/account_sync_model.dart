@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
+import '../consts.dart';
 import '../desktop/widgets/uu_design.dart';
 import '../utils/http_service.dart' as http;
 import 'model.dart';
@@ -17,6 +19,7 @@ class SyncedDevice {
   final String hostname;
   final String username;
   final bool online;
+  final bool allowSameAccountPasswordless;
   final String updatedAt;
 
   const SyncedDevice({
@@ -26,6 +29,7 @@ class SyncedDevice {
     required this.hostname,
     required this.username,
     required this.online,
+    this.allowSameAccountPasswordless = false,
     required this.updatedAt,
   });
 
@@ -43,6 +47,8 @@ class SyncedDevice {
       hostname: (json['hostname'] ?? '').toString(),
       username: (json['username'] ?? '').toString(),
       online: json['online'] == true,
+      allowSameAccountPasswordless:
+          json['allow_same_account_passwordless'] == true,
       updatedAt: (json['updated_at'] ?? '').toString(),
     );
   }
@@ -58,6 +64,7 @@ class AccountSyncModel {
   final RxString displayName = ''.obs;
   final RxBool syncing = false.obs;
   final RxString errorMessage = ''.obs;
+  final RxBool allowSameAccountPasswordless = false.obs;
   final RxList<SyncedDevice> devices = <SyncedDevice>[].obs;
 
   bool get isLoggedIn => username.value.trim().isNotEmpty;
@@ -127,6 +134,10 @@ class AccountSyncModel {
   }
 
   Future<void> restoreSession() async {
+    final savedAllow = (await bind.mainGetOption(
+            key: kOptionAllowSameAccountPasswordless))
+        .trim();
+    allowSameAccountPasswordless.value = savedAllow == 'Y';
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     if (token.isEmpty) {
       username.value = '';
@@ -147,8 +158,68 @@ class AccountSyncModel {
     }
   }
 
-  Future<String?> register(String user, String password) async {
-    return _authenticate('/api/register', user, password);
+  Future<String?> setAllowSameAccountPasswordless(bool enabled) async {
+    allowSameAccountPasswordless.value = enabled;
+    await bind.mainSetOption(
+      key: kOptionAllowSameAccountPasswordless,
+      value: enabled ? 'Y' : 'N',
+    );
+    if (isLoggedIn) {
+      await syncCurrentDevice();
+    }
+    return null;
+  }
+
+  Future<String?> requestSameAccountTicket(String targetPeerId) async {
+    final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    final cleanTarget = normalizeUuPeerId(targetPeerId);
+    if (token.isEmpty || cleanTarget.isEmpty) return null;
+    final matched = devices.firstWhereOrNull((d) => d.id == cleanTarget);
+    if (matched == null || !matched.allowSameAccountPasswordless) {
+      return null;
+    }
+    final baseUrl = await resolveApiBaseUrl();
+    if (baseUrl.isEmpty) return null;
+    try {
+      final myId = normalizeUuPeerId(await bind.mainGetMyId());
+      final resp = await http.post(
+        Uri.parse('$baseUrl/api/account/same-account-ticket'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({
+          'target_peer_id': cleanTarget,
+          'requester_peer_id': myId,
+        }),
+      );
+      if (resp.statusCode == 401) {
+        await _clearLocalSession();
+        return null;
+      }
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        final body = _decodeJsonMap(resp);
+        final ticket = (body['ticket'] ?? '').toString().trim();
+        if (ticket.isNotEmpty) return ticket;
+      }
+    } catch (e) {
+      debugPrint('AccountSyncModel requestSameAccountTicket failed: $e');
+    }
+    return null;
+  }
+
+  Future<void> connectToDevice(BuildContext context, String peerId) async {
+    final cleanId = normalizeUuPeerId(peerId);
+    if (cleanId.isEmpty) return;
+    String? password;
+    if (isLoggedIn) {
+      final ticket = await requestSameAccountTicket(cleanId);
+      if (ticket != null && ticket.isNotEmpty) {
+        password = '$kSameAccountTicketPrefix$ticket';
+      }
+    }
+    if (!context.mounted) return;
+    await connect(context, cleanId, password: password);
   }
 
   Future<String?> login(String user, String password) async {
@@ -175,6 +246,7 @@ class AccountSyncModel {
           'os': platform,
           'username': '',
         },
+        'allow_same_account_passwordless': allowSameAccountPasswordless.value,
       };
       // 严禁在账号登录/注册请求中携带本机验证密码
       final resp = await http.post(
@@ -286,6 +358,7 @@ class AccountSyncModel {
       deviceName: _currentHostname(),
       platform: _currentPlatformName(),
       hostname: _currentHostname(),
+      allowSameAccountPasswordless: allowSameAccountPasswordless.value,
     );
   }
 
@@ -294,6 +367,7 @@ class AccountSyncModel {
     String deviceName = '',
     String platform = '',
     String hostname = '',
+    bool? allowSameAccountPasswordless,
   }) async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final cleanId = normalizeUuPeerId(peerId);
@@ -314,6 +388,8 @@ class AccountSyncModel {
           'device_name': deviceName,
           'platform': platform,
           'hostname': hostname,
+          if (allowSameAccountPasswordless != null)
+            'allow_same_account_passwordless': allowSameAccountPasswordless,
         }),
       );
       if (resp.statusCode == 401) {

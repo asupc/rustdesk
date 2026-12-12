@@ -135,6 +135,9 @@ const String kOptionHideElevateButtonInAcceptWindow =
     "hide-elevate-button-in-accept-window";
 const String kOptionAllowRemoteConfigModification =
     "allow-remote-config-modification";
+const String kOptionAllowSameAccountPasswordless =
+    "allow-same-account-passwordless";
+const String kSameAccountTicketPrefix = "__uu_same_account__:";
 const String kOptionVerificationMethod = "verification-method";
 const String kOptionApproveMode = "approve-mode";
 const String kOptionAllowNumericOneTimePassword =
@@ -307,7 +310,7 @@ const double kDesktopFileTransferHeaderHeight = 25.0;
 
 const double kMinFps = 5;
 const double kDefaultFps = 30;
-const double kMaxFps = 120;
+const double kMaxFps = 144;
 
 const double kMinQuality = 10;
 const double kDefaultQuality = 50;

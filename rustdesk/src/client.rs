@@ -116,6 +116,7 @@ const MAX_DECODE_FAIL_COUNTER: usize = 3;
 
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
 pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
+pub const SAME_ACCOUNT_TICKET_PREFIX: &str = "__uu_same_account__:";
 pub const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
 pub const REQUIRE_2FA: &'static str = "2FA Required";
 pub const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
@@ -3383,11 +3384,11 @@ impl LoginConfigHandler {
             }
         }
         let q = self.image_quality.clone();
+        let allow_more = !crate::using_public_server() || self.direct == Some(true);
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
@@ -3398,15 +3399,18 @@ impl LoginConfigHandler {
                 quality
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
-                }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+        }
+        if let Some(custom_fps) = self.options.get("custom-fps") {
+            let mut custom_fps: i32 = custom_fps.parse().unwrap_or(30);
+            if custom_fps < 1 {
+                custom_fps = 1;
             }
+            let max_allowed = if allow_more { 144 } else { 30 };
+            if custom_fps > max_allowed {
+                custom_fps = max_allowed;
+            }
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
@@ -4697,6 +4701,24 @@ pub async fn handle_hash(
             return false;
         }
     }
+    // Same-account passwordless ticket: send verbatim over encrypted stream without hashing or saving.
+    if password_preset.starts_with(SAME_ACCOUNT_TICKET_PREFIX) {
+        if let Err(error) = send_login(
+            lc.clone(),
+            String::new(),
+            String::new(),
+            password_preset.as_bytes().to_vec(),
+            trust,
+            peer,
+        )
+        .await
+        {
+            interface.on_error(&error.to_string());
+            return false;
+        }
+        lc.write().unwrap().hash = hash;
+        return true;
+    }
     // last password
     let mut password = lc.read().unwrap().password.clone();
     // preset password
@@ -4873,6 +4895,18 @@ pub async fn handle_login_from_ui(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    if password.starts_with(SAME_ACCOUNT_TICKET_PREFIX) {
+        lc.write().unwrap().remember = false;
+        return send_login(
+            lc.clone(),
+            os_username,
+            os_password,
+            password.as_bytes().to_vec(),
+            trust,
+            peer,
+        )
+        .await;
+    }
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {
