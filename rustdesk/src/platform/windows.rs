@@ -1,11 +1,14 @@
 use super::{validate_install_app_name, CursorData, ResultType};
 use crate::{
-    common::PORTABLE_APPNAME_RUNTIME_ENV_KEY,
+    common::{PORTABLE_APPNAME_RUNTIME_ENV_KEY, PORTABLE_EXE_PATH_ENV_KEY},
     custom_server::*,
     ipc,
     privacy_mode::win_topmost_window::{self, WIN_TOPMOST_INJECTED_PROCESS_EXE},
 };
-use base::message_proto::{DisplayInfo, Resolution, WindowsSession};
+use base::{
+    config::keys,
+    message_proto::{DisplayInfo, Resolution, WindowsSession},
+};
 use hbb_common::{
     allow_err,
     anyhow::anyhow,
@@ -1860,6 +1863,10 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 }
 
 pub fn run_after_install() -> ResultType<()> {
+    if let Err(err) = set_start_on_boot(false) {
+        log::warn!("Failed to remove start-on-boot entry: {err:#}");
+    }
+    config::LocalConfig::set_option(keys::OPTION_START_ON_BOOT.to_owned(), String::new());
     let (_, _, _, exe) = get_install_info();
     run_cmds(
         native_after_install_commands(get_after_install(&exe, None, None, None), &exe, false)?,
@@ -1869,6 +1876,9 @@ pub fn run_after_install() -> ResultType<()> {
 }
 
 pub fn run_before_uninstall() -> ResultType<()> {
+    if let Err(err) = set_start_on_boot(false) {
+        log::warn!("Failed to remove start-on-boot entry: {err:#}");
+    }
     run_cmds(get_before_uninstall(true)?, true, "before_install")
 }
 
@@ -1947,6 +1957,9 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
+    if let Err(err) = set_start_on_boot(false) {
+        log::warn!("Failed to remove start-on-boot entry: {err:#}");
+    }
     if is_self_service_running() {
         // This CLI entry is synchronous. Portable builds reuse the retained user configuration.
         let result = tokio::runtime::Builder::new_current_thread()
@@ -3437,6 +3450,64 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     }
     run_after_run_cmds(!show_new_window);
     std::process::exit(0);
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn valid_start_on_boot_exe(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && !path.to_string_lossy().contains('"')
+}
+
+fn start_on_boot_exe() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(PORTABLE_EXE_PATH_ENV_KEY).map(PathBuf::from) {
+        if valid_start_on_boot_exe(&path) {
+            return Some(path);
+        }
+        log::warn!(
+            "Ignoring invalid portable executable path for start-on-boot: {}",
+            path.display()
+        );
+        return None;
+    }
+    std::env::current_exe()
+        .ok()
+        .filter(|path| valid_start_on_boot_exe(path))
+}
+
+fn start_on_boot_command(exe: &Path) -> String {
+    format!("\"{}\" --autostart", exe.display())
+}
+
+pub fn set_start_on_boot(enable: bool) -> ResultType<()> {
+    let name = crate::get_app_name();
+    let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+    if enable {
+        let exe = start_on_boot_exe()
+            .ok_or_else(|| anyhow!("Start-on-boot executable is not available"))?;
+        let command = start_on_boot_command(&exe);
+        run.set_value(&name, &command)?;
+        log::info!("Enabled start on boot: {command}");
+    } else if let Err(err) = run.delete_value(&name) {
+        log::debug!("Failed to delete start-on-boot value {name}: {err}");
+    }
+    Ok(())
+}
+
+pub fn sync_start_on_boot() {
+    // 只对便携 wrapper 触发的运行做路径自愈；安装版由安装器管理自启动。
+    if std::env::var_os(PORTABLE_EXE_PATH_ENV_KEY).is_none() {
+        return;
+    }
+    if config::LocalConfig::get_option(keys::OPTION_START_ON_BOOT) == "Y" {
+        if let Err(err) = set_start_on_boot(true) {
+            log::warn!("Failed to sync start-on-boot: {err:#}");
+        }
+    }
 }
 
 fn get_install_service_commands(path: &str, exe: &str) -> ResultType<InstallCommands> {
@@ -5009,6 +5080,14 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_on_boot_command_quotes_exe_and_passes_autostart() {
+        assert_eq!(
+            start_on_boot_command(Path::new(r"C:\Program Files\RustDesk\RustDesk.exe")),
+            r#""C:\Program Files\RustDesk\RustDesk.exe" --autostart"#
+        );
+    }
 
     #[test]
     fn vbs_files_use_utf16le_with_bom_and_crlf() {

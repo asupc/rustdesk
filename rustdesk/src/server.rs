@@ -664,6 +664,12 @@ pub async fn start_server(_is_server: bool) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main]
 pub async fn start_server(is_server: bool, no_server: bool) {
+    // Windows 端不再提供“停止服务”入口：每次拉起宿主进程都清掉旧的停止标记，
+    // 保证程序运行期间屏幕共享服务始终在线。
+    #[cfg(target_os = "windows")]
+    if !Config::get_option("stop-service").is_empty() {
+        Config::set_option("stop-service".into(), String::new());
+    }
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {

@@ -52,6 +52,8 @@ pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Out
 
 // the executable name of the portable version
 pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
+// 便携 wrapper 的完整路径，开机自启动项优先指向用户可见的 wrapper。
+pub const PORTABLE_EXE_PATH_ENV_KEY: &str = "RUSTDESK_PORTABLE_EXE_PATH";
 
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";

@@ -406,7 +406,6 @@ const kInvalidValueStr = 'InvalidValueStr';
 
 // Config key shared by flutter and other ui.
 const kCommConfKeyTheme = 'theme';
-const kCommConfKeyLang = 'lang';
 
 const kMobilePageConstraints = BoxConstraints(maxWidth: 600);
 
@@ -752,3 +751,4 @@ extension WindowsTargetExt on int {
 const kCheckSoftwareUpdateFinish = 'check_software_update_finish';
 
 const String kOptionCloseToTray = 'close-to-tray';
+const String kOptionStartOnBoot = 'start-on-boot';

@@ -400,9 +400,6 @@ class _General extends StatefulWidget {
 }
 
 class _GeneralState extends State<_General> {
-  final RxBool serviceStop =
-      isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
-  RxBool serviceBtnEnabled = true.obs;
   final GlobalKey _minToolbarOptionKey = GlobalKey();
 
   @override
@@ -411,9 +408,7 @@ class _GeneralState extends State<_General> {
     return ListView(
       controller: scrollController,
       children: [
-        if (!isWeb) service(),
         theme(),
-        _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
@@ -487,34 +482,6 @@ class _GeneralState extends State<_General> {
           label: 'Follow System',
           onChanged: isOptFixed ? null : onChanged),
     ]);
-  }
-
-  Widget service() {
-    if (bind.isOutgoingOnly()) {
-      return const Offstage();
-    }
-
-    final hideStopService =
-        bind.mainGetBuildinOption(key: kOptionHideStopService) == 'Y';
-
-    return Obx(() {
-      if (hideStopService && !serviceStop.value) {
-        return const Offstage();
-      }
-
-      return _Card(title: 'Service', children: [
-        _Button(serviceStop.value ? 'Start' : 'Stop', () {
-          () async {
-            serviceBtnEnabled.value = false;
-            await start_service(serviceStop.value);
-            // enable the button after 1 second
-            Future.delayed(const Duration(seconds: 1), () {
-              serviceBtnEnabled.value = true;
-            });
-          }();
-        }, enabled: serviceBtnEnabled.value)
-      ]);
-    });
   }
 
   Widget other() {
@@ -667,6 +634,22 @@ class _GeneralState extends State<_General> {
         kOptionCloseToTray,
         isServer: false,
         optGetter: () => bind.mainGetLocalOption(key: kOptionCloseToTray) != 'N',
+        optSetter: (key, value) async {
+          await bind.mainSetLocalOption(key: key, value: value ? 'Y' : 'N');
+        },
+      ));
+    }
+    if (isWindows &&
+        !outgoingOnly &&
+        (bind.mainGetEnv(key: kEnvPortableExecutable).isNotEmpty ||
+            !bind.mainIsInstalled())) {
+      children.add(_OptionCheckBox(
+        context,
+        'Start on boot',
+        kOptionStartOnBoot,
+        isServer: false,
+        optGetter: () =>
+            bind.mainGetLocalOption(key: kOptionStartOnBoot) == 'Y',
         optSetter: (key, value) async {
           await bind.mainSetLocalOption(key: key, value: value ? 'Y' : 'N');
         },
@@ -890,38 +873,6 @@ class _GeneralState extends State<_General> {
             ],
           ).marginOnly(left: _kContentHMargin),
       ]);
-    });
-  }
-
-  Widget language() {
-    return futureBuilder(future: () async {
-      String langs = await bind.mainGetLangs();
-      return {'langs': langs};
-    }(), hasData: (res) {
-      Map<String, String> data = res as Map<String, String>;
-      List<dynamic> langsList = jsonDecode(data['langs']!);
-      Map<String, String> langsMap = {for (var v in langsList) v[0]: v[1]};
-      List<String> keys = langsMap.keys.toList();
-      List<String> values = langsMap.values.toList();
-      keys.insert(0, defaultOptionLang);
-      values.insert(0, translate('Default'));
-      String currentKey = bind.mainGetLocalOption(key: kCommConfKeyLang);
-      if (!keys.contains(currentKey)) {
-        currentKey = defaultOptionLang;
-      }
-      final isOptFixed = isOptionFixed(kCommConfKeyLang);
-      return ComboBox(
-        keys: keys,
-        values: values,
-        initialKey: currentKey,
-        onChanged: (key) async {
-          await bind.mainSetLocalOption(key: kCommConfKeyLang, value: key);
-          if (isWeb) reloadCurrentWindow();
-          if (!isWeb) reloadAllWindows();
-          if (!isWeb) bind.mainChangeLanguage(lang: key);
-        },
-        enabled: !isOptFixed,
-      ).marginOnly(left: _kContentHMargin);
     });
   }
 

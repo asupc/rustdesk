@@ -70,6 +70,7 @@ pub fn core_main() -> Option<CoreMainAction> {
     let mut _is_run_as_system = false;
     let mut _is_quick_support = false;
     let mut _is_flutter_invoke_new_connection = false;
+    let mut _is_autostart = false;
     let mut no_server = false;
     let mut arg_exe = Default::default();
     for arg in std::env::args() {
@@ -99,6 +100,8 @@ pub fn core_main() -> Option<CoreMainAction> {
                 _is_quick_support = true;
             } else if arg == "--no-server" {
                 no_server = true;
+            } else if cfg!(windows) && arg == "--autostart" {
+                _is_autostart = true;
             } else {
                 args.push(arg);
             }
@@ -141,7 +144,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     if _is_flutter_invoke_new_connection {
         return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
     }
-    let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+    let click_setup =
+        cfg!(windows) && !_is_autostart && args.is_empty() && crate::common::is_setup(&arg_exe);
     if click_setup && !config::is_disable_installation() {
         args.push("--install".to_owned());
         flutter_args.push("--install".to_string());
@@ -168,6 +172,7 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(windows)]
     {
         _is_quick_support |= !crate::platform::is_installed()
+            && !_is_autostart
             && args.is_empty()
             && (is_quick_support_exe(&arg_exe)
                 || config::LocalConfig::get_option("pre-elevate-service") == "Y"
@@ -188,6 +193,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
     }
     hbb_common::init_log(false, &log_name);
+    #[cfg(windows)]
+    crate::platform::windows::sync_start_on_boot();
 
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
@@ -198,6 +205,7 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(windows)]
     if !crate::platform::is_installed()
         && args.is_empty()
+        && !_is_autostart
         && _is_quick_support
         && !_is_elevate
         && !_is_run_as_system

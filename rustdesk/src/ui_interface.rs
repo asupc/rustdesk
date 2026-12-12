@@ -259,6 +259,13 @@ pub fn set_local_option(key: String, value: String) {
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
     }
+    #[cfg(windows)]
+    if key == keys::OPTION_START_ON_BOOT {
+        if let Err(err) = crate::platform::windows::set_start_on_boot(value == "Y") {
+            log::error!("Failed to update start-on-boot: {err:#}");
+            return;
+        }
+    }
     LocalConfig::set_option(key.clone(), value);
 }
 
@@ -959,14 +966,7 @@ pub fn get_async_job_status() -> String {
 #[inline]
 pub fn get_langs() -> String {
     use serde_json::json;
-    let hide_cjk = crate::lang::cjk_ui_unavailable();
-    let mut x: Vec<(&str, String)> = crate::lang::LANGS
-        .iter()
-        .filter(|a| !hide_cjk || !crate::lang::is_cjk_lang(a.0))
-        .map(|a| (a.0, format!("{} ({})", a.1, a.0)))
-        .collect();
-    x.sort_by(|a, b| a.0.cmp(b.0));
-    json!(x).to_string()
+    json!(crate::lang::LANGS).to_string()
 }
 
 // Preserve relative paths for existing configurations and only remove accidental
