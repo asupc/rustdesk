@@ -203,6 +203,18 @@ final class ConnectionDialog extends Dialog {
         return input;
     }
 
+    TextView addFooterLink(String label, Runnable onClick) {
+        TextView link = text(body.getContext(), label, 13, BRAND);
+        link.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        link.setGravity(Gravity.CENTER);
+        link.setPadding(dp(8), dp(10), dp(8), dp(2));
+        link.setOnClickListener(view -> onClick.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
+        params.topMargin = dp(8);
+        body.addView(link, params);
+        return link;
+    }
+
     void setOnAction(Runnable action) {
         actionButton.setOnClickListener(action == null ? null : view -> action.run());
         actionButton.setEnabled(action != null);

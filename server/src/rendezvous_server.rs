@@ -235,6 +235,18 @@ impl RendezvousServer {
             listener2.local_addr()?
         );
         log::info!("Listening on websocket {}", listener3.local_addr()?);
+        let default_api_port = (port - 2).max(0);
+        let api_port = get_arg_or("api-port", default_api_port.to_string())
+            .parse::<u16>()
+            .unwrap_or(default_api_port as u16);
+        if api_port > 0 {
+            let api_pm = rs.pm.clone();
+            tokio::spawn(async move {
+                crate::account_api::start_api_server(bind_addr, api_port, api_pm).await;
+            });
+        } else {
+            log::info!("Account & device sync HTTP API disabled (--api-port=0)");
+        }
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {

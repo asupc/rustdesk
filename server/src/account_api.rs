@@ -1,0 +1,848 @@
+use crate::common::get_arg_opt;
+use crate::database::{AccountDeviceRecord, AccountRecord};
+use crate::peer::PeerMap;
+use axum::{
+    extract::{Extension, Path},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use chrono::{Duration, Utc};
+use hbb_common::log;
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde_derive::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+
+const DEFAULT_REG_TIMEOUT_MS: i64 = 30_000;
+const JWT_EXPIRATION_DAYS: i64 = 30;
+const MIN_USERNAME_LEN: usize = 3;
+const MAX_USERNAME_LEN: usize = 64;
+const MIN_PASSWORD_LEN: usize = 6;
+const MAX_PASSWORD_LEN: usize = 128;
+
+#[derive(Clone)]
+struct ApiState {
+    pm: PeerMap,
+    jwt_secret: Arc<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    username: String,
+    exp: usize,
+    iat: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct UserResponse {
+    name: String,
+    display_name: String,
+    avatar: String,
+    email: String,
+    note: String,
+    status: i32,
+    is_admin: bool,
+}
+
+impl From<&AccountRecord> for UserResponse {
+    fn from(account: &AccountRecord) -> Self {
+        Self {
+            name: account.username.clone(),
+            display_name: if account.display_name.is_empty() {
+                account.username.clone()
+            } else {
+                account.display_name.clone()
+            },
+            avatar: String::new(),
+            email: String::new(),
+            note: String::new(),
+            status: 1,
+            is_admin: false,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceInfoPayload {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    username: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterPayload {
+    username: String,
+    password: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default, rename = "deviceInfo")]
+    device_info: Option<DeviceInfoPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginPayload {
+    username: String,
+    password: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default, rename = "deviceInfo")]
+    device_info: Option<DeviceInfoPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CurrentUserPayload {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    hostname: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncDeviceItem {
+    id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    alias: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    hostname: String,
+    #[serde(default)]
+    username: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncDevicesPayload {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    alias: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    hostname: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    devices: Vec<SyncDeviceItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameDevicePayload {
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    alias: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncedDeviceResponse {
+    id: String,
+    device_name: String,
+    platform: String,
+    hostname: String,
+    username: String,
+    online: bool,
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AbPeerPayload {
+    id: String,
+    #[serde(default)]
+    alias: String,
+    #[serde(default)]
+    hostname: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    username: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyAbPayload {
+    #[serde(default)]
+    data: String,
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn load_or_create_jwt_secret() -> String {
+    if let Some(env_secret) = get_arg_opt("API_JWT_SECRET") {
+        let trimmed = env_secret.trim().to_owned();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    let path = "./api_jwt_secret";
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let trimmed = existing.trim().to_owned();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    let generated = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    if let Err(err) = std::fs::write(path, &generated) {
+        log::warn!("Failed to persist {}: {}", path, err);
+    }
+    generated
+}
+
+fn normalize_peer_id(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn validate_credentials(username: &str, password: &str) -> Result<(), &'static str> {
+    let username = username.trim();
+    if username.len() < MIN_USERNAME_LEN || username.len() > MAX_USERNAME_LEN {
+        return Err("用户名长度需在 3 到 64 个字符之间");
+    }
+    if username.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("用户名不能包含空白或控制字符");
+    }
+    if password.len() < MIN_PASSWORD_LEN || password.len() > MAX_PASSWORD_LEN {
+        return Err("账号密码长度需在 6 到 128 个字符之间");
+    }
+    Ok(())
+}
+
+fn issue_token(account: &AccountRecord, secret: &str) -> Result<String, String> {
+    let now = Utc::now();
+    let exp = (now + Duration::days(JWT_EXPIRATION_DAYS)).timestamp();
+    let claims = Claims {
+        sub: account.id.clone(),
+        username: account.username.clone(),
+        exp: usize::try_from(exp).unwrap_or(usize::MAX),
+        iat: usize::try_from(now.timestamp()).unwrap_or(0),
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|err| format!("Failed to sign token: {err}"))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(axum::http::header::AUTHORIZATION)?;
+    let text = value.to_str().ok()?.trim();
+    let token = text
+        .strip_prefix("Bearer ")
+        .or_else(|| text.strip_prefix("bearer "))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+async fn authenticate(headers: &HeaderMap, state: &ApiState) -> Result<AccountRecord, Response> {
+    let token = extract_bearer_token(headers)
+        .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "未登录或登录凭证缺失"))?;
+    let validation = Validation::new(Algorithm::HS256);
+    let data = decode::<Claims>(
+        &token,
+        &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| json_error(StatusCode::UNAUTHORIZED, "登录凭证无效或已过期"))?;
+
+    match state.pm.db.get_account_by_id(&data.claims.sub).await {
+        Ok(Some(account)) => Ok(account),
+        Ok(None) => Err(json_error(StatusCode::UNAUTHORIZED, "账号不存在")),
+        Err(err) => {
+            log::error!("Database error authenticating account: {}", err);
+            Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误"))
+        }
+    }
+}
+
+async fn bind_device_if_present(
+    state: &ApiState,
+    account_id: &str,
+    raw_id: &str,
+    device_name: &str,
+    platform: &str,
+    hostname: &str,
+    device_username: &str,
+) {
+    let peer_id = normalize_peer_id(raw_id);
+    if peer_id.is_empty() || peer_id.len() > crate::peer::MAX_PEER_ID_LEN {
+        return;
+    }
+    let resolved_name = if !device_name.trim().is_empty() {
+        device_name.trim()
+    } else {
+        hostname.trim()
+    };
+    if let Err(err) = state
+        .pm
+        .db
+        .upsert_account_device(
+            account_id,
+            &peer_id,
+            resolved_name,
+            platform.trim(),
+            hostname.trim(),
+            device_username.trim(),
+        )
+        .await
+    {
+        log::warn!("Failed to bind device {} to account: {}", peer_id, err);
+    }
+}
+
+async fn build_device_responses(
+    state: &ApiState,
+    records: Vec<AccountDeviceRecord>,
+) -> Vec<SyncedDeviceResponse> {
+    let mut devices = Vec::with_capacity(records.len());
+    for rec in records {
+        let online = state
+            .pm
+            .is_peer_online(&rec.peer_id, DEFAULT_REG_TIMEOUT_MS)
+            .await;
+        let display_name = if !rec.device_name.trim().is_empty() {
+            rec.device_name
+        } else if !rec.hostname.trim().is_empty() {
+            rec.hostname.clone()
+        } else {
+            String::new()
+        };
+        devices.push(SyncedDeviceResponse {
+            id: rec.peer_id,
+            device_name: display_name,
+            platform: rec.platform,
+            hostname: rec.hostname,
+            username: rec.device_username,
+            online,
+            updated_at: rec.updated_at,
+        });
+    }
+    devices
+}
+
+async fn handle_register(
+    Extension(state): Extension<ApiState>,
+    Json(payload): Json<RegisterPayload>,
+) -> Response {
+    let username = payload.username.trim().to_owned();
+    if let Err(msg) = validate_credentials(&username, &payload.password) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    match state.pm.db.get_account_by_username(&username).await {
+        Ok(Some(_)) => return json_error(StatusCode::CONFLICT, "该账号已存在"),
+        Ok(None) => {}
+        Err(err) => {
+            log::error!("Failed to query account: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误");
+        }
+    }
+    let password_hash = match bcrypt::hash(&payload.password, bcrypt::DEFAULT_COST) {
+        Ok(h) => h,
+        Err(err) => {
+            log::error!("Failed to hash password: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "密码加密失败");
+        }
+    };
+    let display_name = if payload.display_name.trim().is_empty() {
+        username.clone()
+    } else {
+        payload.display_name.trim().to_owned()
+    };
+    let account = match state
+        .pm
+        .db
+        .create_account(&username, &password_hash, &display_name)
+        .await
+    {
+        Ok(acc) => acc,
+        Err(err) => {
+            log::error!("Failed to create account: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "创建账号失败");
+        }
+    };
+
+    if !payload.id.trim().is_empty() {
+        let (name, os, dev_user) = match payload.device_info {
+            Some(info) => (info.name, info.os, info.username),
+            None => (String::new(), payload.platform.clone(), String::new()),
+        };
+        let platform = if !payload.platform.trim().is_empty() {
+            payload.platform.as_str()
+        } else {
+            os.as_str()
+        };
+        bind_device_if_present(&state, &account.id, &payload.id, &name, platform, &name, &dev_user)
+            .await;
+    }
+
+    let token = match issue_token(&account, &state.jwt_secret) {
+        Ok(t) => t,
+        Err(err) => {
+            log::error!("{}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "签发登录凭证失败");
+        }
+    };
+    Json(json!({
+        "type": "access_token",
+        "access_token": token,
+        "user": UserResponse::from(&account),
+    }))
+    .into_response()
+}
+
+async fn handle_login(
+    Extension(state): Extension<ApiState>,
+    Json(payload): Json<LoginPayload>,
+) -> Response {
+    let username = payload.username.trim().to_owned();
+    if username.is_empty() || payload.password.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "请输入账号和密码");
+    }
+    let account = match state.pm.db.get_account_by_username(&username).await {
+        Ok(Some(acc)) => acc,
+        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, "账号或密码错误"),
+        Err(err) => {
+            log::error!("Failed to query account on login: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误");
+        }
+    };
+    let verified = bcrypt::verify(&payload.password, &account.password_hash).unwrap_or(false);
+    if !verified {
+        return json_error(StatusCode::UNAUTHORIZED, "账号或密码错误");
+    }
+
+    if !payload.id.trim().is_empty() {
+        let (name, os, dev_user) = match payload.device_info {
+            Some(info) => (info.name, info.os, info.username),
+            None => (String::new(), payload.platform.clone(), String::new()),
+        };
+        let platform = if !payload.platform.trim().is_empty() {
+            payload.platform.as_str()
+        } else {
+            os.as_str()
+        };
+        bind_device_if_present(&state, &account.id, &payload.id, &name, platform, &name, &dev_user)
+            .await;
+    }
+
+    let token = match issue_token(&account, &state.jwt_secret) {
+        Ok(t) => t,
+        Err(err) => {
+            log::error!("{}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "签发登录凭证失败");
+        }
+    };
+    Json(json!({
+        "type": "access_token",
+        "access_token": token,
+        "user": UserResponse::from(&account),
+    }))
+    .into_response()
+}
+
+async fn handle_current_user(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    payload: Option<Json<CurrentUserPayload>>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    if let Some(Json(body)) = payload {
+        if !body.id.trim().is_empty() {
+            bind_device_if_present(
+                &state,
+                &account.id,
+                &body.id,
+                &body.device_name,
+                &body.platform,
+                &body.hostname,
+                "",
+            )
+            .await;
+        }
+    }
+    Json(UserResponse::from(&account)).into_response()
+}
+
+async fn handle_logout() -> Response {
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn handle_login_options() -> Response {
+    Json(json!([])).into_response()
+}
+
+async fn handle_list_devices(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let records = match state.pm.db.list_account_devices(&account.id).await {
+        Ok(list) => list,
+        Err(err) => {
+            log::error!("Failed to list account devices: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取设备列表失败");
+        }
+    };
+    let devices = build_device_responses(&state, records).await;
+    Json(json!({ "devices": devices })).into_response()
+}
+
+async fn handle_sync_devices(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<SyncDevicesPayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+
+    if !payload.id.trim().is_empty() {
+        let name = if !payload.device_name.trim().is_empty() {
+            payload.device_name.as_str()
+        } else {
+            payload.alias.as_str()
+        };
+        bind_device_if_present(
+            &state,
+            &account.id,
+            &payload.id,
+            name,
+            &payload.platform,
+            &payload.hostname,
+            &payload.username,
+        )
+        .await;
+    }
+
+    for item in payload.devices {
+        let name = if !item.device_name.trim().is_empty() {
+            item.device_name.as_str()
+        } else {
+            item.alias.as_str()
+        };
+        bind_device_if_present(
+            &state,
+            &account.id,
+            &item.id,
+            name,
+            &item.platform,
+            &item.hostname,
+            &item.username,
+        )
+        .await;
+    }
+
+    let records = match state.pm.db.list_account_devices(&account.id).await {
+        Ok(list) => list,
+        Err(err) => {
+            log::error!("Failed to list account devices after sync: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "同步设备列表失败");
+        }
+    };
+    let devices = build_device_responses(&state, records).await;
+    Json(json!({ "devices": devices })).into_response()
+}
+
+async fn handle_rename_device(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Path(peer_id): Path<String>,
+    Json(payload): Json<RenameDevicePayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let peer_id = normalize_peer_id(&peer_id);
+    if peer_id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "无效的设备 ID");
+    }
+    let name = if !payload.device_name.trim().is_empty() {
+        payload.device_name.trim()
+    } else {
+        payload.alias.trim()
+    };
+    if let Err(err) = state
+        .pm
+        .db
+        .rename_account_device(&account.id, &peer_id, name)
+        .await
+    {
+        log::error!("Failed to rename device {}: {}", peer_id, err);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "重命名设备失败");
+    }
+    Json(json!({ "status": "ok", "id": peer_id, "device_name": name })).into_response()
+}
+
+async fn handle_delete_device(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Path(peer_id): Path<String>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let peer_id = normalize_peer_id(&peer_id);
+    if peer_id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "无效的设备 ID");
+    }
+    if let Err(err) = state.pm.db.delete_account_device(&account.id, &peer_id).await {
+        log::error!("Failed to delete device {}: {}", peer_id, err);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "移除设备失败");
+    }
+    Json(json!({ "status": "ok", "id": peer_id })).into_response()
+}
+
+// --- RustDesk Address Book compatibility endpoints (strictly without storing passwords) ---
+
+async fn handle_ab_personal(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "guid": format!("personal-{}", account.id),
+        "name": "我的设备",
+        "rule": 3,
+    }))
+    .into_response()
+}
+
+async fn handle_ab_peers(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let records = match state.pm.db.list_account_devices(&account.id).await {
+        Ok(list) => list,
+        Err(err) => {
+            log::error!("Failed to list ab peers: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取设备列表失败");
+        }
+    };
+    let data: Vec<Value> = records
+        .into_iter()
+        .map(|rec| {
+            json!({
+                "id": rec.peer_id,
+                "username": rec.device_username,
+                "hostname": rec.hostname,
+                "alias": rec.device_name,
+                "platform": rec.platform,
+                "tags": [],
+            })
+        })
+        .collect();
+    Json(json!({
+        "total": data.len(),
+        "data": data,
+    }))
+    .into_response()
+}
+
+async fn handle_ab_peer_upsert(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<AbPeerPayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let name = if !payload.alias.trim().is_empty() {
+        payload.alias.as_str()
+    } else {
+        payload.hostname.as_str()
+    };
+    bind_device_if_present(
+        &state,
+        &account.id,
+        &payload.id,
+        name,
+        &payload.platform,
+        &payload.hostname,
+        &payload.username,
+    )
+    .await;
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn handle_ab_peer_delete(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(ids): Json<Vec<String>>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    for raw_id in ids {
+        let peer_id = normalize_peer_id(&raw_id);
+        if !peer_id.is_empty() {
+            let _ = state.pm.db.delete_account_device(&account.id, &peer_id).await;
+        }
+    }
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn handle_ab_legacy_get(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    let records = match state.pm.db.list_account_devices(&account.id).await {
+        Ok(list) => list,
+        Err(err) => {
+            log::error!("Failed to list legacy ab: {}", err);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取设备列表失败");
+        }
+    };
+    let peers: Vec<Value> = records
+        .into_iter()
+        .map(|rec| {
+            json!({
+                "id": rec.peer_id,
+                "username": rec.device_username,
+                "hostname": rec.hostname,
+                "alias": rec.device_name,
+                "platform": rec.platform,
+                "tags": [],
+            })
+        })
+        .collect();
+    let serialized = json!({
+        "tags": [],
+        "peers": peers,
+    })
+    .to_string();
+    Json(json!({ "data": serialized })).into_response()
+}
+
+async fn handle_ab_legacy_post(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<LegacyAbPayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(acc) => acc,
+        Err(resp) => return resp,
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(&payload.data) {
+        if let Some(peers) = parsed.get("peers").and_then(|v| v.as_array()) {
+            for peer in peers {
+                let id = peer.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                let alias = peer.get("alias").and_then(|v| v.as_str()).unwrap_or_default();
+                let hostname = peer
+                    .get("hostname")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let platform = peer
+                    .get("platform")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let username = peer
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                // Intentionally ignore password/hash fields: server never stores device passwords.
+                let name = if !alias.trim().is_empty() { alias } else { hostname };
+                bind_device_if_present(&state, &account.id, id, name, platform, hostname, username)
+                    .await;
+            }
+        }
+    }
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn handle_ok_noop() -> Response {
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+fn build_router(state: ApiState) -> Router {
+    Router::new()
+        .route("/api/register", post(handle_register))
+        .route("/api/login", post(handle_login))
+        .route("/api/currentUser", post(handle_current_user))
+        .route("/api/logout", post(handle_logout))
+        .route("/api/login-options", get(handle_login_options))
+        .route("/api/account/devices", get(handle_list_devices))
+        .route("/api/account/devices/sync", post(handle_sync_devices))
+        .route(
+            "/api/account/devices/:peer_id",
+            put(handle_rename_device).delete(handle_delete_device),
+        )
+        .route("/api/ab/personal", get(handle_ab_personal))
+        .route("/api/ab/peers", post(handle_ab_peers))
+        .route("/api/ab/peer/add/:guid", post(handle_ab_peer_upsert))
+        .route("/api/ab/peer/update/:guid", put(handle_ab_peer_upsert))
+        .route("/api/ab/peer/:guid", delete(handle_ab_peer_delete))
+        .route("/api/ab", get(handle_ab_legacy_get).post(handle_ab_legacy_post))
+        .route("/api/sysinfo", post(handle_ok_noop))
+        .route("/api/heartbeat", post(handle_ok_noop))
+        .layer(Extension(state))
+        .layer(CorsLayer::permissive())
+}
+
+pub(crate) async fn start_api_server(bind_addr: Option<IpAddr>, api_port: u16, pm: PeerMap) {
+    let ip = bind_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let addr = SocketAddr::new(ip, api_port);
+    let state = ApiState {
+        pm,
+        jwt_secret: Arc::new(load_or_create_jwt_secret()),
+    };
+    let app = build_router(state);
+    log::info!("Listening on http {} for account & device sync API", addr);
+    let server = match axum::Server::try_bind(&addr) {
+        Ok(builder) => builder.serve(app.into_make_service()),
+        Err(err) => {
+            log::error!("Failed to bind account API server on {}: {}", addr, err);
+            return;
+        }
+    };
+    if let Err(err) = server.await {
+        log::error!("Account API server stopped with error: {}", err);
+    }
+}

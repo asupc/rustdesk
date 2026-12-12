@@ -24,6 +24,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
+import '../widgets/uu_design.dart';
+import '../widgets/uu_desktop_home.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -63,8 +65,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        buildLeftPane(context),
-        if (!isIncomingOnly) const VerticalDivider(width: 1),
+        isIncomingOnly ? buildLeftPane(context) : const UuDesktopLeftRail(),
+        if (!isIncomingOnly)
+          const VerticalDivider(width: 1, thickness: 1, color: UuColors.border),
         if (!isIncomingOnly) Expanded(child: buildRightPane(context)),
       ],
     ));

@@ -53,7 +53,10 @@ import java.security.GeneralSecurityException;
 import java.security.ProviderException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -71,6 +74,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private static final String CONNECTION_INTERRUPTED_MESSAGE = "远程连接已中断，请检查网络及远端设备后重试。";
     private static final long PEER_STATUS_REFRESH_INTERVAL_MS = 15_000;
     private static final String PEER_NAME_PREFERENCE_PREFIX = "peer_name_";
+    private static final String ACCOUNT_TOKEN_PREF = "account_token";
+    private static final String ACCOUNT_USERNAME_PREF = "account_username";
+    private static final String API_SERVER_PREF = "api_server";
     private record Display(int x, int y, boolean cursorEmbedded) {}
     private record Resolution(int width, int height) {
         String label() { return width + " × " + height; }
@@ -93,6 +99,12 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private Future<?> pendingServerCheck;
     private int serverCheckVersion;
     private final ExecutorService peerChecks = Executors.newSingleThreadExecutor();
+    private final ExecutorService accountTasks = Executors.newSingleThreadExecutor();
+    private String accountToken = "";
+    private String accountUsername = "";
+    private final List<String> syncedOrder = new ArrayList<>();
+    private final Map<String, String> syncedNames = new HashMap<>();
+    private boolean accountSyncing;
     private final Handler peerStatusHandler = new Handler(Looper.getMainLooper());
     private final Runnable peerStatusRefresh = this::checkPeerStatuses;
     private Future<?> pendingPeerCheck;
@@ -167,6 +179,8 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             String id = saved.optString(i);
             if (!id.isEmpty()) recent.add(id);
         }
+        accountToken = preferences.getString(ACCOUNT_TOKEN_PREF, "");
+        accountUsername = preferences.getString(ACCOUNT_USERNAME_PREF, "");
         home = new HomeView(this, this);
         applyHomeInsets();
         showHome();
@@ -182,11 +196,14 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     private void showHome() {
         styleWindow(false);
-        home.setRecentPeers(recent, this::readPeerName);
+        refreshHomeDeviceList();
         setContentView(home);
         applySystemBars(false);
         home.requestApplyInsets();
         startPeerChecks();
+        if (isAccountLoggedIn() && server != null) {
+            refreshAccountDevices(false);
+        }
     }
 
     private void applyHomeInsets() {
@@ -822,7 +839,11 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             }
             edit.apply();
             dialog.dismiss();
-            home.setRecentPeers(recent, this::readPeerName);
+            if (syncedNames.containsKey(id)) {
+                syncedNames.put(id, name);
+            }
+            refreshHomeDeviceList();
+            syncRenameToAccount(id, name);
         };
         setSubmitAction(input, EditorInfo.IME_ACTION_DONE, submit);
         input.requestFocus();
@@ -840,16 +861,24 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 preferences.getString("id_server", ""), inputType);
         EditText key = dialog.addField("服务器 Key", "粘贴服务器公钥",
                 preferences.getString("server_key", ""), inputType);
+        EditText api = dialog.addField("账号同步 API（可选）", "留空默认使用 21114 端口",
+                preferences.getString(API_SERVER_PREF, ""), inputType);
         address.setTextDirection(View.TEXT_DIRECTION_LTR);
         key.setTextDirection(View.TEXT_DIRECTION_LTR);
+        api.setTextDirection(View.TEXT_DIRECTION_LTR);
         address.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         address.setNextFocusForwardId(key.getId());
+        key.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        key.setNextFocusForwardId(api.getId());
         key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        api.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         Runnable submit = () -> {
             String enteredAddress = address.getText().toString().trim();
             String normalizedAddress = normalizeServerAddress(enteredAddress);
             String normalizedKey = normalizeServerKey(key.getText().toString().trim());
+            String enteredApi = api.getText().toString().trim();
             if (normalizedAddress == null) {
                 dialog.showError(address, "请输入域名或 IP，可附带端口");
             } else if (normalizedKey == null) {
@@ -857,14 +886,18 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             } else {
                 preferences.edit().putString("id_server", enteredAddress)
                         .putString("server_key", normalizedKey)
+                        .putString(API_SERVER_PREF, enteredApi)
                         .remove("relay_server").remove("approval").remove("force_relay").apply();
                 server = new ServerConfig(normalizedAddress, normalizedKey);
                 dialog.dismiss();
                 home.clearConnectionFailure();
                 checkServer();
+                if (isAccountLoggedIn()) {
+                    refreshAccountDevices(false);
+                }
             }
         };
-        setSubmitAction(key, EditorInfo.IME_ACTION_DONE, submit);
+        setSubmitAction(api, EditorInfo.IME_ACTION_DONE, submit);
         showHomeDialog(dialog, submit);
     }
 
@@ -925,11 +958,12 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     private void checkPeerStatuses() {
-        if (!activityResumed || connection != null || server == null || recent.isEmpty()
+        List<String> allPeers = mergedPeers();
+        if (!activityResumed || connection != null || server == null || allPeers.isEmpty()
                 || isFinishing() || isDestroyed()) return;
         ServerConfig config = server;
         List<String> peers = new ArrayList<>();
-        for (String peer : recent) {
+        for (String peer : allPeers) {
             String id = HomeView.normalizePeerId(peer);
             if (!id.isEmpty() && !peers.contains(id)) peers.add(id);
         }
@@ -1002,10 +1036,251 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         recent.add(0, id);
         if (recent.size() > 20) recent.remove(recent.size() - 1);
         preferences.edit().putString("recent", new JSONArray(recent).toString()).apply();
+        syncConnectedDeviceToAccount(id, readPeerName(id), peerPlatform);
     }
 
     private String readPeerName(String id) {
-        return preferences.getString(PEER_NAME_PREFERENCE_PREFIX + id, "");
+        String local = preferences.getString(PEER_NAME_PREFERENCE_PREFIX + id, "");
+        if (!local.isEmpty()) return local;
+        String remote = syncedNames.get(id);
+        return remote == null ? "" : remote;
+    }
+
+    private boolean isAccountLoggedIn() {
+        return accountToken != null && !accountToken.isEmpty()
+                && accountUsername != null && !accountUsername.isEmpty();
+    }
+
+    private String resolveApiBaseUrl() {
+        String idAddr = server != null ? server.address() : preferences.getString("id_server", "");
+        return AccountSyncClient.resolveApiBaseUrl(idAddr, preferences.getString(API_SERVER_PREF, ""));
+    }
+
+    private List<String> mergedPeers() {
+        Set<String> merged = new LinkedHashSet<>();
+        for (String id : syncedOrder) {
+            if (id != null && !id.isEmpty()) merged.add(id);
+        }
+        for (String id : recent) {
+            if (id != null && !id.isEmpty()) merged.add(id);
+        }
+        return new ArrayList<>(merged);
+    }
+
+    private void refreshHomeDeviceList() {
+        if (home == null) return;
+        home.setAccountState(isAccountLoggedIn() ? accountUsername : "", syncedOrder.size(), accountSyncing);
+        home.setSyncedPeerIds(new LinkedHashSet<>(syncedOrder));
+        home.setRecentPeers(mergedPeers(), this::readPeerName);
+    }
+
+    @Override public void showAccountDialog() {
+        if (homeDialog != null || connection != null) return;
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null) {
+            toast("请先配置自建服务地址");
+            showServerSettings();
+            return;
+        }
+        if (isAccountLoggedIn()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("账号同步")
+                    .setMessage("当前账号：" + accountUsername
+                            + "\n已同步设备：" + syncedOrder.size() + " 台"
+                            + "\n\n说明：服务端仅保存设备列表与在线状态，不保存设备验证密码；退出登录仍可使用中转服务。")
+                    .setPositiveButton("立即同步", (d, w) -> refreshAccountDevices(true))
+                    .setNeutralButton("退出登录", (d, w) -> logoutAccount())
+                    .setNegativeButton("关闭", null)
+                    .show();
+            return;
+        }
+        showAuthDialog(false);
+    }
+
+    private void showAuthDialog(boolean registerMode) {
+        if (homeDialog != null || connection != null) return;
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null) {
+            toast("请先配置自建服务地址");
+            showServerSettings();
+            return;
+        }
+        String title = registerMode ? "注册同步账号" : "登录同步账号";
+        String desc = "登录后自动同步名下设备，服务端不保存设备验证密码。";
+        String action = registerMode ? "注册并登录" : "登录";
+        ConnectionDialog dialog = new ConnectionDialog(this, title, desc, action);
+        EditText userField = dialog.addField("账号", "3-64 位用户名", accountUsername,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText passField = dialog.addField("账号密码", "至少 6 位密码", "",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText confirmField = registerMode
+                ? dialog.addField("确认密码", "再次输入账号密码", "",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                : null;
+        dialog.addFooterLink(registerMode ? "已有账号？切换到登录" : "没有账号？注册新账号", () -> {
+            dialog.dismiss();
+            showAuthDialog(!registerMode);
+        });
+        Runnable submit = () -> {
+            String username = userField.getText().toString().trim();
+            String password = passField.getText().toString();
+            if (username.length() < 3) {
+                dialog.showError(userField, "用户名至少 3 个字符");
+                return;
+            }
+            if (password.length() < 6) {
+                dialog.showError(passField, "账号密码至少 6 位");
+                return;
+            }
+            if (confirmField != null && !password.equals(confirmField.getText().toString())) {
+                dialog.showError(confirmField, "两次输入的密码不一致");
+                return;
+            }
+            dialog.setOnAction(null);
+            accountTasks.submit(() -> {
+                AccountSyncClient.AuthResult result = registerMode
+                        ? AccountSyncClient.register(baseUrl, username, password)
+                        : AccountSyncClient.login(baseUrl, username, password);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!result.ok()) {
+                        dialog.setOnAction(() -> submit.run());
+                        dialog.showError(passField, result.error());
+                        return;
+                    }
+                    accountToken = result.token();
+                    accountUsername = result.username();
+                    preferences.edit()
+                            .putString(ACCOUNT_TOKEN_PREF, accountToken)
+                            .putString(ACCOUNT_USERNAME_PREF, accountUsername)
+                            .apply();
+                    dialog.dismiss();
+                    toast((registerMode ? "注册" : "登录") + "成功，正在同步设备");
+                    refreshAccountDevices(false);
+                });
+            });
+        };
+        setSubmitAction(confirmField != null ? confirmField : passField, EditorInfo.IME_ACTION_DONE, submit);
+        showHomeDialog(dialog, submit);
+    }
+
+    private void refreshAccountDevices(boolean showToastOnResult) {
+        if (!isAccountLoggedIn()) return;
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null) return;
+        String token = accountToken;
+        accountSyncing = true;
+        refreshHomeDeviceList();
+        accountTasks.submit(() -> {
+            AccountSyncClient.DeviceListResult result = AccountSyncClient.fetchDevices(baseUrl, token);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                accountSyncing = false;
+                if (result.unauthorized()) {
+                    clearLocalAccountState();
+                    toast("登录已过期，请重新登录");
+                    return;
+                }
+                if (!result.ok()) {
+                    refreshHomeDeviceList();
+                    if (showToastOnResult) toast(result.error());
+                    return;
+                }
+                applySyncedDevices(result.devices());
+                if (showToastOnResult) {
+                    toast("已同步 " + result.devices().size() + " 台设备");
+                }
+            });
+        });
+    }
+
+    private void applySyncedDevices(List<AccountSyncClient.SyncedDevice> devices) {
+        syncedOrder.clear();
+        syncedNames.clear();
+        Map<String, NativeSession.PeerStatus> serverStatuses = new HashMap<>();
+        for (AccountSyncClient.SyncedDevice dev : devices) {
+            syncedOrder.add(dev.id());
+            if (!dev.deviceName().isEmpty()) {
+                syncedNames.put(dev.id(), dev.deviceName());
+            } else if (!dev.hostname().isEmpty()) {
+                syncedNames.put(dev.id(), dev.hostname());
+            }
+            serverStatuses.put(dev.id(),
+                    dev.online() ? NativeSession.PeerStatus.ONLINE : NativeSession.PeerStatus.OFFLINE);
+        }
+        refreshHomeDeviceList();
+        if (!serverStatuses.isEmpty() && home != null) {
+            home.setPeerStatuses(serverStatuses);
+        }
+        startPeerChecks();
+    }
+
+    private void syncConnectedDeviceToAccount(String id, String deviceName, String platform) {
+        if (!isAccountLoggedIn()) return;
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null) return;
+        String token = accountToken;
+        accountTasks.submit(() -> {
+            AccountSyncClient.DeviceListResult result =
+                    AccountSyncClient.syncDevice(baseUrl, token, id, deviceName, platform);
+            if (result.ok()) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        applySyncedDevices(result.devices());
+                    }
+                });
+            }
+        });
+    }
+
+    private void syncRenameToAccount(String id, String name) {
+        if (!isAccountLoggedIn()) return;
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null) return;
+        String token = accountToken;
+        accountTasks.submit(() -> AccountSyncClient.renameDevice(baseUrl, token, id, name));
+    }
+
+    @Override public void removeSyncedDevice(String peerId) {
+        if (!isAccountLoggedIn()) return;
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null) return;
+        String token = accountToken;
+        accountTasks.submit(() -> {
+            AccountSyncClient.SimpleResult result = AccountSyncClient.deleteDevice(baseUrl, token, peerId);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (result.unauthorized()) {
+                    clearLocalAccountState();
+                    toast("登录已过期，请重新登录");
+                } else if (result.ok()) {
+                    syncedOrder.remove(peerId);
+                    syncedNames.remove(peerId);
+                    refreshHomeDeviceList();
+                    toast("已从账号中移除设备");
+                } else {
+                    toast(result.error());
+                }
+            });
+        });
+    }
+
+    private void logoutAccount() {
+        String baseUrl = resolveApiBaseUrl();
+        String token = accountToken;
+        clearLocalAccountState();
+        toast("已退出账号，仍可免登录使用中转服务");
+        accountTasks.submit(() -> AccountSyncClient.logout(baseUrl, token));
+    }
+
+    private void clearLocalAccountState() {
+        accountToken = "";
+        accountUsername = "";
+        accountSyncing = false;
+        syncedOrder.clear();
+        syncedNames.clear();
+        preferences.edit().remove(ACCOUNT_TOKEN_PREF).remove(ACCOUNT_USERNAME_PREF).apply();
+        refreshHomeDeviceList();
     }
 
     private static JSONArray array(String json) {
@@ -1943,6 +2218,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         stopPeerChecks();
         peerChecks.shutdownNow();
         serverChecks.shutdownNow();
+        accountTasks.shutdownNow();
         screenshotWriter.shutdown();
         if (pendingScreenshot != null) pendingScreenshot.recycle();
         if (homeDialog != null) homeDialog.dismiss();

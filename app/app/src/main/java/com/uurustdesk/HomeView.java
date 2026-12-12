@@ -36,6 +36,8 @@ public final class HomeView extends LinearLayout {
         void showConnectDialog();
         void showRenameDialog(String peerId);
         void showServerSettings();
+        void showAccountDialog();
+        void removeSyncedDevice(String peerId);
     }
 
     private static final int PAGE = 0xFFF5F7FA;
@@ -64,6 +66,11 @@ public final class HomeView extends LinearLayout {
     private final FrameLayout serverControl;
     private final LinearLayout serverBadge;
     private final FrameLayout serverIndicator;
+    private final LinearLayout accountBar;
+    private final TextView accountLabel;
+    private final TextView accountActionBadge;
+    private final TextView listHeading;
+    private final Set<String> syncedPeerIds = new LinkedHashSet<>();
 
     public HomeView(Context context, Actions actions) {
         super(context);
@@ -112,6 +119,24 @@ public final class HomeView extends LinearLayout {
         titleRow.addView(add, addParams);
         addBlock(header, titleRow, 0);
 
+        accountBar = row();
+        accountBar.setPadding(dp(14), dp(10), dp(12), dp(10));
+        accountBar.setBackground(touch(CARD, 12));
+        accountBar.setOnClickListener(view -> this.actions.showAccountDialog());
+        configureAccessibleButton(accountBar);
+        accountLabel = label("未登录账号（免登录可用中转）", 13, SECONDARY);
+        accountLabel.setMaxLines(1);
+        accountLabel.setEllipsize(TextUtils.TruncateAt.END);
+        accountBar.addView(accountLabel, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        accountActionBadge = label("登录 / 注册", 12, BLUE);
+        accountActionBadge.setTypeface(MEDIUM);
+        accountActionBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        accountActionBadge.setBackground(shape(TINT, 8));
+        LayoutParams badgeParams = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        badgeParams.setMarginStart(dp(8));
+        accountBar.addView(accountActionBadge, badgeParams);
+        addBlock(header, accountBar, 8);
+
         connectionNotice = row();
         connectionNotice.setPadding(dp(12), dp(4), dp(4), dp(4));
         connectionNotice.setBackground(shape(WARNING_TINT, 12));
@@ -133,7 +158,8 @@ public final class HomeView extends LinearLayout {
         content.setPadding(dp(18), dp(16), dp(18), dp(20));
         scroll.addView(content, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
-        addBlock(content, heading("最近连接", 15), 0);
+        listHeading = heading("最近连接", 15);
+        addBlock(content, listHeading, 0);
         deviceList = column();
         deviceList.setBackground(shape(CARD, 12));
         deviceList.setClipToOutline(true);
@@ -151,6 +177,42 @@ public final class HomeView extends LinearLayout {
     void clearConnectionFailure() {
         connectionNotice.setVisibility(GONE);
         connectionRetry.setOnClickListener(null);
+    }
+
+    void setAccountState(String username, int syncedCount, boolean syncing) {
+        boolean loggedIn = username != null && !username.trim().isEmpty();
+        if (loggedIn) {
+            accountLabel.setText("账号：" + username.trim());
+            accountLabel.setTextColor(INK);
+            accountLabel.setTypeface(MEDIUM);
+            if (syncing) {
+                accountActionBadge.setText("同步中...");
+                accountActionBadge.setTextColor(BLUE);
+                accountActionBadge.setBackground(shape(TINT, 8));
+            } else {
+                accountActionBadge.setText("已同步 " + syncedCount + " 台");
+                accountActionBadge.setTextColor(SUCCESS);
+                accountActionBadge.setBackground(shape(SUCCESS_TINT, 8));
+            }
+            listHeading.setText("同步设备与最近连接");
+            accountBar.setContentDescription("已登录账号 " + username.trim() + "，已同步 " + syncedCount + " 台设备");
+        } else {
+            accountLabel.setText("未登录账号（免登录可用中转）");
+            accountLabel.setTextColor(SECONDARY);
+            accountLabel.setTypeface(Typeface.DEFAULT);
+            accountActionBadge.setText("登录 / 注册");
+            accountActionBadge.setTextColor(BLUE);
+            accountActionBadge.setBackground(shape(TINT, 8));
+            listHeading.setText("最近连接");
+            accountBar.setContentDescription("未登录账号，点击登录或注册以同步设备列表");
+        }
+    }
+
+    void setSyncedPeerIds(Set<String> ids) {
+        syncedPeerIds.clear();
+        if (ids != null) {
+            syncedPeerIds.addAll(ids);
+        }
     }
 
     void setServerStatus(NativeSession.ServerStatus status) {
@@ -262,7 +324,10 @@ public final class HomeView extends LinearLayout {
         name.setEllipsize(hasName ? TextUtils.TruncateAt.END : TextUtils.TruncateAt.MIDDLE);
         if (!hasName) name.setTextDirection(View.TEXT_DIRECTION_LTR);
         addBlock(info, name, 0);
-        TextView detail = label(hasName ? "设备 ID " + displayId : "设备 ID", 12, SECONDARY);
+        boolean synced = syncedPeerIds.contains(id);
+        String detailText = hasName ? "设备 ID " + displayId : "设备 ID";
+        if (synced) detailText += " · 账号同步";
+        TextView detail = label(detailText, 12, SECONDARY);
         detail.setMaxLines(1);
         detail.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         addBlock(info, detail, 2);
@@ -291,9 +356,16 @@ public final class HomeView extends LinearLayout {
         item.setOnClickListener(view -> actions.connect(id));
         item.setOnLongClickListener(anchor -> {
             PopupMenu menu = new PopupMenu(getContext(), anchor, Gravity.END);
-            menu.getMenu().add("重命名");
+            menu.getMenu().add(0, 1, 0, "重命名");
+            if (syncedPeerIds.contains(id)) {
+                menu.getMenu().add(0, 2, 1, "从账号移除");
+            }
             menu.setOnMenuItemClickListener(selected -> {
-                actions.showRenameDialog(id);
+                if (selected.getItemId() == 2) {
+                    actions.removeSyncedDevice(id);
+                } else {
+                    actions.showRenameDialog(id);
+                }
                 return true;
             });
             menu.show();
