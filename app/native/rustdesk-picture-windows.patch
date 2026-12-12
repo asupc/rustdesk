@@ -1,0 +1,26 @@
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -2022,6 +2022,12 @@
+         #[cfg(any(target_os = "windows", target_os = "linux"))]
+         {
+             platform_additions.insert("support_view_camera".into(), json!(true));
++        }
++
++        #[cfg(target_os = "windows")]
++        {
++            // 主控端按能力开放 144 帧，旧被控端仍按原有上限使用。
++            platform_additions.insert("uu_max_fps".into(), json!(super::video_qos::MAX_FPS));
+         }
+ 
+         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+--- a/src/server/video_qos.rs
++++ b/src/server/video_qos.rs
+@@ -50,7 +50,7 @@
+ // Constants
+ pub const FPS: u32 = 30;
+ pub const MIN_FPS: u32 = 1;
+-pub const MAX_FPS: u32 = 120;
++pub const MAX_FPS: u32 = 144;
+ pub const INIT_FPS: u32 = 15;
+ const MIN_AUTO_FPS: u32 = 5;
+ 

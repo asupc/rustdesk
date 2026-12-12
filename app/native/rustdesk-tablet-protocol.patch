@@ -1,0 +1,29 @@
+diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -178,12 +178,25 @@
+   int32 y = 2;
+ }
+ 
++message UuTabletContact {
++  uint32 id = 1;
++  sint32 x = 2;
++  sint32 y = 3;
++}
++
++message UuTabletFrame {
++  // 当前仍按住的触点，省略的旧触点视为抬起。
++  repeated UuTabletContact contacts = 1;
++  bool cancelled = 2;
++}
++
+ message TouchEvent {
+   oneof union {
+     TouchScaleUpdate scale_update = 1;
+     TouchPanStart pan_start = 2;
+     TouchPanUpdate pan_update = 3;
+     TouchPanEnd pan_end = 4;
++    UuTabletFrame uu_tablet_frame = 101;
+   }
+ }
+ 

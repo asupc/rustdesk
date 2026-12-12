@@ -1,0 +1,22 @@
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -2271,6 +2271,18 @@
+                         _ => {}
+                     }
+                 }
++                #[cfg(target_os = "android")]
++                Some(message::Union::UuCursorVisibility(state)) => {
++                    if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++                        crate::uu_android::receive_cursor_visibility(&sink, state.visible);
++                    }
++                }
++                #[cfg(target_os = "android")]
++                Some(message::Union::UuGamepadRumble(state)) => {
++                    if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++                        crate::uu_android::receive_gamepad_rumble(&sink, state.strength);
++                    }
++                }
+                 Some(message::Union::Misc(misc)) => match misc.union {
+                     Some(misc::Union::AudioFormat(f)) => {
+                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();

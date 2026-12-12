@@ -1,0 +1,37 @@
+diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -1002,6 +1002,22 @@
+   }
+ }
+ 
++// 触屏虚拟手柄的完整状态，按连接独立维护。
++message UuGamepadState {
++  fixed32 digital = 1;
++  fixed32 left = 2;
++  fixed32 right = 3;
++  bool disconnect = 4;
++}
++
++message UuGamepadRumble {
++  uint32 strength = 1;
++}
++
++message UuCursorVisibility {
++  bool visible = 1;
++}
++
+ message Message {
+   oneof union {
+     SignedId signed_id = 3;
+@@ -1037,5 +1053,8 @@
+     PortForwardChannel port_forward_channel = 33;
+     // Auto Login: the peer types the password only if it is at its logon or lock screen.
+     OSLogin os_login = 34;
+-  }
+-}
++    UuGamepadState uu_gamepad_state = 101;
++    UuGamepadRumble uu_gamepad_rumble = 102;
++    UuCursorVisibility uu_cursor_visibility = 103;
++  }
++}

@@ -1,0 +1,557 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -35,12 +35,14 @@
+ mod manual_update;
+ mod version;
+ pub use version::*;
+-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
++#[cfg(any(target_os = "ios", feature = "flutter"))]
+ mod bridge_generated;
+-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
++#[cfg(any(target_os = "ios", feature = "flutter"))]
+ pub mod flutter;
+-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
++#[cfg(any(target_os = "ios", feature = "flutter"))]
+ pub mod flutter_ffi;
++#[cfg(all(target_os = "android", not(feature = "flutter")))]
++mod uu_android;
+ use common::*;
+ mod auth_2fa;
+ mod trusted_devices;
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -47,7 +47,7 @@
+     bail,
+     config::{
+         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
+-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
++        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT,
+     },
+     futures::future::{select_ok, BoxFuture, FutureExt},
+     get_version_number, log,
+@@ -474,20 +474,14 @@
+         };
+         let (rendezvous_server, servers, contained) = if other_server.is_empty() {
+             crate::get_rendezvous_server(1_000).await
++        } else if other_server == PUBLIC_SERVER {
++            bail!("请使用已配置的自建服务");
+         } else {
+-            if other_server == PUBLIC_SERVER {
+-                (
+-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
+-                    RENDEZVOUS_SERVERS[1..]
+-                        .iter()
+-                        .map(|x| x.to_string())
+-                        .collect(),
+-                    true,
+-                )
+-            } else {
+-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+-            }
++            (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+         };
++        if rendezvous_server.is_empty() {
++            bail!("请先配置自建服务地址和 Key");
++        }
+ 
+         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
+         // be used, so probing v6 reachability is wasted work on every such connection.
+@@ -1986,7 +1980,7 @@
+         Some(rx_started)
+     }
+ 
+-    #[cfg(target_os = "android")]
++    #[cfg(all(target_os = "android", feature = "flutter"))]
+     fn try_start_clipboard(_p: Option<()>) -> Option<UnboundedReceiver<()>> {
+         let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
+         if clipboard_lock.running {
+@@ -2667,7 +2661,9 @@
+         let luid = Self::get_adapter_luid();
+         log::info!("new video handler for display #{_display}, format: {format:?}, luid: {luid:?}");
+         let rgba_format =
+-            if cfg!(feature = "flutter") && (cfg!(windows) || cfg!(target_os = "linux")) {
++            if cfg!(all(target_os = "android", not(feature = "flutter")))
++                || (cfg!(feature = "flutter") && (cfg!(windows) || cfg!(target_os = "linux")))
++            {
+                 ImageFormat::ABGR
+             } else {
+                 ImageFormat::ARGB
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2303,7 +2303,11 @@
+ /// The server's key exchange on `conn`. `Ok(true)` once the stream is encrypted. `Ok(false)`
+ /// when the server sent something else first, nothing parseable, or closed: `secure_tcp`
+ /// tolerates that for servers from before the exchange, `secure_tcp_required` does not.
+-async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<bool> {
++pub(crate) async fn key_exchange(
++    conn: &mut Stream,
++    key: &str,
++    log_on_success: bool,
++) -> ResultType<bool> {
+     let rs_pk = get_rs_pk(key);
+     let Some(rs_pk) = rs_pk else {
+         bail!("Handshake failed: invalid public key from rendezvous server");
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -1702,6 +1702,10 @@
+ }
+ 
+ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
++    #[cfg(all(target_os = "android", not(feature = "flutter")))]
++    fn android_cancel_sink(&self) -> Option<crate::uu_android::UiSink> {
++        None
++    }
+     fn set_cursor_data(&self, cd: CursorData);
+     fn set_cursor_id(&self, id: String);
+     fn set_cursor_position(&self, cp: CursorPosition);
+@@ -1792,8 +1796,17 @@
+     }
+ 
+     fn send(&self, data: Data) {
+-        if let Some(sender) = self.sender.read().unwrap().as_ref() {
+-            sender.send(data).ok();
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        let key_trace = match &data {
++            Data::Message(msg) if matches!(&msg.union, Some(message::Union::KeyEvent(_))) => {
++                self.ui_handler.android_cancel_sink().filter(|sink| sink.tracing_keys())
++            }
++            _ => None,
++        };
++        let _queued = self.sender.read().unwrap().as_ref().map(|sender| sender.send(data).is_ok());
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        if let Some(sink) = key_trace {
++            sink.record_key_queue(_queued);
+         }
+     }
+ 
+@@ -1977,6 +1990,10 @@
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+     *handler.sender.write().unwrap() = Some(sender.clone());
++    #[cfg(all(target_os = "android", not(feature = "flutter")))]
++    if handler.ui_handler.android_cancel_sink().is_some_and(|sink| sink.cancelled()) {
++        return;
++    }
+     let token = LocalConfig::get_option("access_token");
+     let key = crate::get_key(false).await;
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -195,15 +195,23 @@
+             ConnType::default()
+         };
+ 
+-        match Client::start(
+-            &self.handler.get_id(),
+-            key,
+-            token,
+-            conn_type,
+-            self.handler.clone(),
+-        )
+-        .await
+-        {
++        let id = self.handler.get_id();
++        let connect = Client::start(&id, key, token, conn_type, self.handler.clone());
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        let android_sink = self.handler.ui_handler.android_cancel_sink();
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        let result = if let Some(sink) = &android_sink {
++            tokio::select! {
++                biased;
++                _ = sink.wait_cancelled() => return,
++                result = connect => result,
++            }
++        } else {
++            connect.await
++        };
++        #[cfg(any(not(target_os = "android"), feature = "flutter"))]
++        let result = connect.await;
++        match result {
+             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                 self.handler
+                     .connection_round_state
+@@ -289,6 +297,8 @@
+                 let mut webrtc_suspect_since: Option<Instant> = None;
+                 let mut last_rx_progress = peer.rx_progress();
+                 let mut peer_gone = false;
++                #[cfg(all(target_os = "android", not(feature = "flutter")))]
++                let mut resume_probe = None;
+ 
+                 loop {
+                     tokio::select! {
+@@ -296,7 +306,7 @@
+                             if let Some(res) = res {
+                                 match res {
+                                     Err(err) => {
+-                                        self.handler.on_establish_connection_error(err.to_string());
++                                        peer_gone = self.report_transport_error(&err, true);
+                                         break;
+                                     }
+                                     Ok(ref bytes) => {
+@@ -315,6 +325,8 @@
+                                 if self.handler.is_restarting_remote_device() {
+                                     log::info!("Restart remote device");
+                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
++                                } else if self.record_peer_reset() {
++                                    peer_gone = true;
+                                 } else {
+                                     log::info!("Reset by the peer");
+                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
+@@ -335,7 +347,10 @@
+                         }
+                         _ = self.timer.tick() => {
+                             if last_recv_time.elapsed() >= SEC30 {
+-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
++                                peer_gone = self.record_resume_disconnect();
++                                if !peer_gone {
++                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
++                                }
+                                 break;
+                             }
+                             if !self.read_jobs.is_empty() {
+@@ -354,6 +369,14 @@
+                             {
+                                 self.handler.msgbox("restarting-show", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                 break;
++                            }
++                            #[cfg(all(target_os = "android", not(feature = "flutter")))]
++                            if let Some(sink) = &android_sink {
++                                let authenticated = self.handler.lc.read().unwrap().peer_info.is_some();
++                                if authenticated && sink.check_resume_connection(&mut peer, &mut resume_probe).await {
++                                    peer_gone = true;
++                                    break;
++                                }
+                             }
+                             let rx_progress = peer.rx_progress();
+                             // `None` for transports that report none, and it never changes for a
+@@ -383,7 +406,9 @@
+                                 // waits for a click, where the timeout this arrives ahead of is
+                                 // retryable and reconnects on its own. Keep that message for it.
+                                 #[cfg(not(feature = "flutter"))]
+-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
++                                if !self.record_resume_disconnect() {
++                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
++                                }
+                                 break;
+                             }
+                             let elapsed = fps_instant.elapsed().as_millis();
+@@ -444,7 +469,7 @@
+                 }
+             }
+             Err(err) => {
+-                self.handler.on_establish_connection_error(err.to_string());
++                self.report_transport_error(err.as_ref(), false);
+             }
+         }
+         self.handle_disconnected(round);
+@@ -461,6 +486,37 @@
+                 );
+             }
+         }
++    }
++
++    fn report_transport_error(&self, error: &(dyn std::error::Error + 'static), _connected: bool) -> bool {
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        if self.handler.ui_handler.android_cancel_sink()
++            .is_some_and(|sink| sink.record_transport_error(error, _connected))
++        {
++            return true;
++        }
++        self.handler.on_establish_connection_error(error.to_string());
++        false
++    }
++
++    fn record_peer_reset(&self) -> bool {
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++            let error = std::io::Error::new(
++                std::io::ErrorKind::ConnectionReset,
++                "Reset by the peer",
++            );
++            return sink.record_transport_error(&error, true);
++        }
++        false
++    }
++
++    fn record_resume_disconnect(&self) -> bool {
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++            return sink.record_resume_disconnect(None);
++        }
++        false
+     }
+ 
+     fn handle_disconnected(&self, round: u32) {
+@@ -847,7 +903,12 @@
+                     },
+                     _ => {}
+                 }
+-                allow_err!(peer.send(&msg).await);
++                let sent = peer.send(&msg).await;
++                #[cfg(all(target_os = "android", not(feature = "flutter")))]
++                if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++                    sink.record_input_send(&msg, sent.is_ok());
++                }
++                allow_err!(sent);
+             }
+             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                 log::info!("send files, is remote {}", is_remote);
+@@ -1353,6 +1414,7 @@
+                 self.handler.on_voice_call_waiting();
+             }
+             Data::CloseVoiceCall => {
++                self.voice_call_request_timestamp = None;
+                 self.stop_voice_call();
+                 let msg = new_voice_call_request(false);
+                 self.handler
+@@ -1797,7 +1859,7 @@
+                                 },
+                             ));
+                             // To make sure current text clipboard data is updated.
+-                            #[cfg(not(target_os = "ios"))]
++                            #[cfg(all(not(target_os = "ios"), any(not(target_os = "android"), feature = "flutter")))]
+                             if let Some(mut rx) = rx {
+                                 timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
+                             }
+@@ -1889,8 +1951,14 @@
+                                 self.handler.clipboard(content);
+                             }
+                         }
+-                        #[cfg(target_os = "android")]
++                        #[cfg(all(target_os = "android", feature = "flutter"))]
+                         crate::clipboard::handle_msg_clipboard(cb);
++                        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++                        if self.handler.is_text_clipboard_required() {
++                            if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++                                crate::uu_android::receive_clipboard(&sink, std::slice::from_ref(&cb));
++                            }
++                        }
+                     }
+                 }
+                 Some(message::Union::MultiClipboards(_mcb)) => {
+@@ -1933,8 +2001,14 @@
+                                 }
+                             }
+                         }
+-                        #[cfg(target_os = "android")]
++                        #[cfg(all(target_os = "android", feature = "flutter"))]
+                         crate::clipboard::handle_msg_multi_clipboards(_mcb);
++                        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++                        if self.handler.is_text_clipboard_required() {
++                            if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++                                crate::uu_android::receive_clipboard(&sink, &_mcb.clipboards);
++                            }
++                        }
+                     }
+                 }
+                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+@@ -2477,6 +2551,12 @@
+                     _ => {}
+                 },
+                 Some(message::Union::TestDelay(t)) => {
++                    #[cfg(all(target_os = "android", not(feature = "flutter")))]
++                    if t.from_client {
++                        if let Some(sink) = self.handler.ui_handler.android_cancel_sink() {
++                            sink.acknowledge_resume_probe(t.time);
++                        }
++                    }
+                     self.handler.handle_test_delay(t, peer).await;
+                 }
+                 Some(message::Union::AudioFrame(frame)) => {
+--- a/src/server/audio_service.rs
++++ b/src/server/audio_service.rs
+@@ -174,7 +174,10 @@
+                 };
+                 send_f32(data, &mut encoder, &sp);
+             } else {
++                #[cfg(feature = "flutter")]
+                 hbb_common::sleep(0.1).await;
++                #[cfg(not(feature = "flutter"))]
++                hbb_common::sleep(0.005).await;
+             }
+         }
+         Ok(())
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -2,7 +2,7 @@
+ use crate::flutter;
+ #[cfg(target_os = "windows")]
+ use crate::platform::windows::{get_char_from_vk, get_unicode_from_vk};
+-#[cfg(not(feature = "flutter"))]
++#[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+ use crate::ui::CUR_SESSION;
+ use crate::ui_session_interface::{InvokeUiSession, Session};
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+@@ -1049,7 +1049,11 @@
+ }
+ 
+ pub fn send_key_event(key_event: &KeyEvent) {
+-    #[cfg(not(feature = "flutter"))]
++    #[cfg(all(target_os = "android", not(feature = "flutter")))]
++    if let Some(session) = crate::uu_android::current_session() {
++        session.send_key_event(key_event);
++    }
++    #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
+         session.send_key_event(key_event);
+     }
+@@ -1061,7 +1065,11 @@
+ }
+ 
+ pub fn get_peer_platform() -> String {
+-    #[cfg(not(feature = "flutter"))]
++    #[cfg(all(target_os = "android", not(feature = "flutter")))]
++    if let Some(session) = crate::uu_android::current_session() {
++        return session.peer_platform();
++    }
++    #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
+         return session.peer_platform();
+     }
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -23,7 +23,9 @@
+     display_service, ipc, privacy_mode, video_service, VERSION,
+ };
+ #[cfg(any(target_os = "android", target_os = "ios"))]
+-use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
++use crate::common::DEVICE_NAME;
++#[cfg(all(target_os = "android", feature = "flutter"))]
++use crate::flutter::connection_manager::start_channel;
+ use cidr_utils::cidr::IpCidr;
+ #[cfg(target_os = "android")]
+ use hbb_common::protobuf::EnumOrUnknown;
+@@ -663,6 +665,12 @@
+             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
+             conn_audit_two_factor: ConnAuditTwoFactor::None,
+         };
++        #[cfg(all(target_os = "android", not(feature = "flutter")))]
++        if cfg!(target_os = "android") {
++            // 原生客户端只主动连接其他设备。
++            conn.closed = true;
++            return;
++        }
+         let addr = hbb_common::try_into_v4(addr);
+         if !conn.on_open(addr).await {
+             conn.closed = true;
+@@ -670,7 +678,7 @@
+             sleep(1.).await;
+             return;
+         }
+-        #[cfg(target_os = "android")]
++        #[cfg(all(target_os = "android", feature = "flutter"))]
+         start_channel(rx_to_cm, tx_from_cm);
+         #[cfg(target_os = "android")]
+         conn.send_permission(Permission::Keyboard, conn.keyboard)
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -266,7 +266,7 @@
+         .unwrap_or(false)
+ }
+ 
+-#[cfg(target_os = "android")]
++#[cfg(all(target_os = "android", feature = "flutter"))]
+ fn notify_android_needs_deploy() {
+     if NOTIFIED_NEEDS_DEPLOY.load(Ordering::SeqCst) {
+         return;
+@@ -279,6 +279,9 @@
+         NOTIFIED_NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+     }
+ }
++
++#[cfg(all(target_os = "android", not(feature = "flutter")))]
++fn notify_android_needs_deploy() {}
+ 
+ #[cfg(target_os = "android")]
+ pub(crate) fn reset_needs_deploy_notification() {
+--- a/libs/hbb_common/src/config.rs
++++ b/libs/hbb_common/src/config.rs
+@@ -113,8 +113,8 @@
+     'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+ ];
+ 
+-pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
+-pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
++// 此客户端只使用用户填写的服务器与公钥。
++pub const RS_PUB_KEY: &str = "";
+ 
+ pub const RENDEZVOUS_PORT: i32 = 21116;
+ pub const RELAY_PORT: i32 = 21117;
+@@ -1047,53 +1047,21 @@
+     }
+ 
+     pub fn get_rendezvous_server() -> String {
+-        let mut rendezvous_server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+-        if rendezvous_server.is_empty() {
+-            rendezvous_server = Self::get_option("custom-rendezvous-server");
+-        }
+-        if rendezvous_server.is_empty() {
+-            rendezvous_server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+-        }
+-        if rendezvous_server.is_empty() {
+-            rendezvous_server = CONFIG2.read().unwrap().rendezvous_server.clone();
+-        }
+-        if rendezvous_server.is_empty() {
+-            rendezvous_server = Self::get_rendezvous_servers()
+-                .drain(..)
+-                .next()
+-                .unwrap_or_default();
+-        }
+-        if !rendezvous_server.contains(':') {
+-            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
+-        }
+-        rendezvous_server
++        let server = Self::get_option("custom-rendezvous-server");
++        if server.is_empty() {
++            server
++        } else {
++            crate::socket_client::check_port(server, RENDEZVOUS_PORT)
++        }
+     }
+ 
+     pub fn get_rendezvous_servers() -> Vec<String> {
+-        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+-        if !s.is_empty() {
+-            return vec![s];
+-        }
+-        let s = Self::get_option("custom-rendezvous-server");
+-        if !s.is_empty() {
+-            return vec![s];
+-        }
+-        let s = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+-        if !s.is_empty() {
+-            return vec![s];
+-        }
+-        let serial_obsolute = CONFIG2.read().unwrap().serial > SERIAL;
+-        if serial_obsolute {
+-            let ss: Vec<String> = Self::get_option("rendezvous-servers")
+-                .split(',')
+-                .filter(|x| x.contains('.'))
+-                .map(|x| x.to_owned())
+-                .collect();
+-            if !ss.is_empty() {
+-                return ss;
+-            }
+-        }
+-        return RENDEZVOUS_SERVERS.iter().map(|x| x.to_string()).collect();
++        let server = Self::get_rendezvous_server();
++        if server.is_empty() {
++            Vec::new()
++        } else {
++            vec![server]
++        }
+     }
+ 
+     pub fn reset_online() {
+--- a/libs/hbb_common/Cargo.toml
++++ b/libs/hbb_common/Cargo.toml
+@@ -56,7 +56,8 @@
+     "tls12",
+     "ring",
+ ], default-features = false }
+-tokio-native-tls = "0.3"
++# 同一依赖也用于 Linux 宿主机的构建脚本，为宿主机启用随源码编译的 OpenSSL。
++tokio-native-tls = { version = "0.3", features = ["vendored"] }
+ # Fork of v0.26.2: upstream's WebSocketStream exposes get_config but no set_config, so a
+ # message cap lowered before authorization could never be lifted again. One commit on top of
+ # the tag; pinned by rev, not branch, because a fork branch can be rewritten under the lockfile.

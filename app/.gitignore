@@ -1,0 +1,9 @@
+.gradle/
+.idea/
+.native-build/
+**/build/
+local.properties
+app/src/main/jniLibs/
+*.iml
+app/native-libs/
+!gradle/wrapper/gradle-wrapper.jar

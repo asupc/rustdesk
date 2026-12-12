@@ -1,0 +1,87 @@
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -76,6 +76,8 @@
+ pub mod display_service;
+ #[cfg(windows)]
+ pub mod portable_service;
++#[cfg(windows)]
++mod tablet_touch;
+ mod service;
+ mod video_qos;
+ pub mod video_service;
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -804,6 +804,10 @@
+                             log::info!("Change permission {} -> {}", name, enabled);
+                             if &name == "keyboard" {
+                                 conn.keyboard = enabled;
++                                #[cfg(windows)]
++                                if !enabled {
++                                    conn.cancel_tablet_touch();
++                                }
+                                 conn.send_permission(Permission::Keyboard, enabled).await;
+                                 if let Some(s) = conn.server.upgrade() {
+                                     s.write().unwrap().subscribe(
+@@ -1981,6 +1985,9 @@
+         }
+         #[cfg(target_os = "windows")]
+         {
++            if super::tablet_touch::supported() {
++                platform_additions.insert("uu_tablet_touch".into(), json!(1));
++            }
+             platform_additions.insert(
+                 "is_installed".into(),
+                 json!(crate::platform::is_installed()),
+@@ -2473,6 +2480,18 @@
+         self.tx_input
+             .send(MessageInput::Pointer((msg, conn_id)))
+             .ok();
++    }
++
++    #[cfg(windows)]
++    fn cancel_tablet_touch(&self) {
++        let mut touch = TouchEvent::new();
++        touch.set_uu_tablet_frame(UuTabletFrame {
++            cancelled: true,
++            ..Default::default()
++        });
++        let mut pointer = PointerDeviceEvent::new();
++        pointer.set_touch_event(touch);
++        self.input_pointer(pointer, self.inner.id());
+     }
+ 
+     #[inline]
+@@ -5051,6 +5070,10 @@
+         if let Ok(q) = o.disable_keyboard.enum_value() {
+             if q != BoolOption::NotSet {
+                 self.disable_keyboard = q == BoolOption::Yes;
++                #[cfg(windows)]
++                if self.disable_keyboard {
++                    self.cancel_tablet_touch();
++                }
+                 if let Some(s) = self.server.upgrade() {
+                     s.write().unwrap().subscribe(
+                         super::clipboard_service::NAME,
+@@ -5306,6 +5329,8 @@
+             return;
+         }
+         self.closed = true;
++        #[cfg(windows)]
++        self.cancel_tablet_touch();
+         // If voice A,B -> C, and A,B has voice call
+         // B disconnects, C will reset the voice call input.
+         //
+diff --git a/src/server/input_service.rs b/src/server/input_service.rs
+--- a/src/server/input_service.rs
++++ b/src/server/input_service.rs
+@@ -1245,6 +1245,8 @@
+                 #[cfg(target_os = "windows")]
+                 handle_scale(_scale_evt.scale);
+             }
++            #[cfg(windows)]
++            Some(touch_event::Union::UuTabletFrame(frame)) => super::tablet_touch::handle(conn, frame),
+             _ => {}
+         },
+         _ => {}
