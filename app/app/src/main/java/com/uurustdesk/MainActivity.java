@@ -1160,13 +1160,13 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 dialog.showError(passField, "账号密码至少 6 位");
                 return;
             }
-            dialog.setOnAction(null);
+            dialog.setActionEnabled(false);
             accountTasks.submit(() -> {
                 AccountSyncClient.AuthResult result = AccountSyncClient.login(baseUrl, username, password);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     if (!result.ok()) {
-                        dialog.setOnAction(() -> submit.run());
+                        dialog.setActionEnabled(true);
                         dialog.showError(passField, result.error());
                         return;
                     }

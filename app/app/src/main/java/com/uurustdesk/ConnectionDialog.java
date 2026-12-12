@@ -215,6 +215,10 @@ final class ConnectionDialog extends Dialog {
         return link;
     }
 
+    void setActionEnabled(boolean enabled) {
+        actionButton.setEnabled(enabled);
+    }
+
     void setOnAction(Runnable action) {
         actionButton.setOnClickListener(action == null ? null : view -> action.run());
         actionButton.setEnabled(action != null);
