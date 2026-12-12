@@ -1,0 +1,15 @@
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!docker/
+!docker/nas-sqlx-schema.sql
+!src/
+!src/**
+!libs/
+!libs/hbb_common/
+!libs/hbb_common/**
+**/.git
+**/.git/**
+**/target
+**/target/**

@@ -1,0 +1,40 @@
+services:
+  hbbs:
+    image: rustdesk-nas:local
+    pull_policy: never
+    command: ["hbbs", "-k", "_"]
+    environment:
+      RELAY_SERVERS: "${RUSTDESK_RELAY_ADDRESS:-}"
+    ports:
+      - "${RUSTDESK_API_BIND:-0.0.0.0}:${RUSTDESK_API_PORT:-21114}:21114/tcp"
+      - "${RUSTDESK_NAT_PORT:-21115}:21115/tcp"
+      - "${RUSTDESK_ID_PORT:-21116}:21116/tcp"
+      - "${RUSTDESK_ID_PORT:-21116}:21116/udp"
+      - "${RUSTDESK_ID_WS_PORT:-21118}:21118/tcp"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", ": </dev/tcp/127.0.0.1/21116"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    restart: unless-stopped
+
+  hbbr:
+    image: rustdesk-nas:local
+    pull_policy: never
+    command: ["hbbr", "-k", "_"]
+    ports:
+      - "${RUSTDESK_RELAY_PORT:-21117}:21117/tcp"
+      - "${RUSTDESK_RELAY_WS_PORT:-21119}:21119/tcp"
+    volumes:
+      - ./data:/data
+    depends_on:
+      hbbs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", ": </dev/tcp/127.0.0.1/21117"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    restart: unless-stopped

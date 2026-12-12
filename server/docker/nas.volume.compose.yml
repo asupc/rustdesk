@@ -1,0 +1,10 @@
+services:
+  hbbs:
+    volumes:
+      - rustdesk-data:/data
+  hbbr:
+    volumes:
+      - rustdesk-data:/data
+
+volumes:
+  rustdesk-data:
