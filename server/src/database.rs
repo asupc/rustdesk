@@ -160,6 +160,19 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await;
+        let has_custom_name: i64 = sqlx::query_scalar(
+            "select count(*) from pragma_table_info('account_device') where name = 'custom_name'",
+        )
+        .fetch_one(self.pool.get().await?.deref_mut())
+        .await?;
+        if has_custom_name == 0 {
+            sqlx::query("alter table account_device add column custom_name integer not null default 0")
+                .execute(self.pool.get().await?.deref_mut())
+                .await?;
+            sqlx::query("update account_device set custom_name = 1 where device_name != '' and device_name != hostname")
+                .execute(self.pool.get().await?.deref_mut())
+                .await?;
+        }
         Ok(())
     }
 
@@ -325,7 +338,7 @@ impl Database {
             "insert into account_device(account_id, peer_id, device_name, platform, hostname, device_username, allow_same_account_passwordless, updated_at)
              values(?, ?, ?, ?, ?, ?, ?, current_timestamp)
              on conflict(account_id, peer_id) do update set
-                device_name = case when excluded.device_name != '' then excluded.device_name else account_device.device_name end,
+                device_name = case when account_device.custom_name = 1 then account_device.device_name when excluded.device_name != '' then excluded.device_name else account_device.device_name end,
                 platform = case when excluded.platform != '' then excluded.platform else account_device.platform end,
                 hostname = case when excluded.hostname != '' then excluded.hostname else account_device.hostname end,
                 device_username = case when excluded.device_username != '' then excluded.device_username else account_device.device_username end,
@@ -370,11 +383,14 @@ impl Database {
         device_name: &str,
     ) -> ResultType<bool> {
         let res = sqlx::query(
-            "update account_device set device_name = ?, updated_at = current_timestamp where account_id = ? and peer_id = ?",
+            "insert into account_device(account_id, peer_id, device_name, custom_name)
+             values(?, ?, ?, 1)
+             on conflict(account_id, peer_id) do update set
+                device_name = excluded.device_name, custom_name = 1, updated_at = current_timestamp",
         )
-        .bind(device_name)
         .bind(account_id)
         .bind(peer_id)
+        .bind(device_name)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(res.rows_affected() > 0)
