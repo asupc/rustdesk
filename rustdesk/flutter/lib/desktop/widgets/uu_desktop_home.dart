@@ -111,7 +111,7 @@ Future<void> showUuAuthDialog(BuildContext context) async {
                     errorText!,
                     style: const TextStyle(
                       fontSize: 12,
-                      color: UuColors.danger,
+                      color: UuColors.error,
                     ),
                   ),
                 ],
@@ -931,7 +931,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
     super.initState();
     _recentPeers = Peers(
       name: 'uu_recent_peers',
-      getInitPeers: () => [],
+      getInitPeers: () => RxList<Peer>(),
       loadEvent: 'load_recent_peers',
     );
     _recentPeers.addListener(_onRecentUpdated);
