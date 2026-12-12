@@ -62,7 +62,7 @@ bandwidth tuning, Docker image variables, and examples.
 .\server\docker\deploy-nas.ps1 -Nas nasuser@192.168.1.20 -DeployPath /volume1/docker/rustdesk
 ```
 
-SSH 不是 22 端口时加 `-SshPort 2222`。部署前确认：
+SSH 不是 22 端口时加 `-SshPort 2222`。请在 Windows PowerShell 中运行，不要在 Git Bash 里执行：Git Bash 会把 `/volume1/...` 改写成 `C:/Program Files/Git/volume1/...`，导致 `-DeployPath` 参数校验失败。部署前确认：
 
 - 本机的 Linux Docker 引擎已启动，且有 Docker Buildx；本机能访问镜像和 Rust 依赖源。`-Nas` 也可使用 SSH 配置中的主机别名；并行部署时若使用别名，建议显式传入 `-RelayHost`。
 - NAS 已启用 SSH，安装了 Docker 和支持 `up --wait` 的 Compose v2。SSH 用户无需交互即可运行 `docker`，并能写入部署目录。先用 `ssh` 核对并信任 NAS 主机密钥，配置 SSH 密钥登录。脚本支持 `linux/amd64` 和 `linux/arm64`，自动读取 NAS Docker 的架构；跨架构构建需要本机 Buildx 支持目标平台。
@@ -73,7 +73,7 @@ SSH 不是 22 端口时加 `-SshPort 2222`。部署前确认：
 
 客户端的 **ID 服务器**填写 NAS 的可达地址，**Key** 使用 NAS 上 `data/id_ed25519.pub` 的内容。同一地址上的默认中转端口为 `21117/TCP`，**中转服务器**可留空。原生客户端还需要 `21115/TCP` 和 `21116/TCP+UDP`；Web 客户端另用 `21118–21119/TCP`。
 
-账号同步 API 的 `21114/TCP` 只映射到 NAS 的 `127.0.0.1`。需要从其他设备使用账号同步时，请在 NAS 上配置 HTTPS 反向代理到 `http://127.0.0.1:21114`，并把 HTTPS 地址填入客户端；不要直接向公网开放明文 API。开启 `-PortOffset` 后，API 会随之改为 `21114 + 偏移量`（默认 `-PortOffset 100` 时为 `21214`），反向代理目标也要同步修改。
+账号同步 API 的 `21114/TCP` 默认只映射到 NAS 的 `127.0.0.1`。需要从其他设备使用账号同步时，推荐在 NAS 上配置 HTTPS 反向代理到 `http://127.0.0.1:21114`，并把 HTTPS 地址填入客户端，不要直接向公网开放明文 API。若确实需要直接暴露（例如光猫已做端口映射且只在内网使用），部署时加 `-ExposeApi`，API 会绑定到 `0.0.0.0`；重跑部署脚本会重写 `rustdesk.env`，因此每次都要带上该参数，否则会退回只绑本机。开启 `-PortOffset` 后，API 会随之改为 `21114 + 偏移量`（默认 `-PortOffset 100` 时为 `21214`），反向代理目标和端口映射也要同步修改。
 
 部署失败时，可在 NAS SSH 会话中进入部署目录，运行：
 

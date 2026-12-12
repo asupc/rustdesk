@@ -14,7 +14,8 @@ RUN --mount=type=cache,id=rustdesk-nas-registry,target=/usr/local/cargo/registry
     --mount=type=cache,id=rustdesk-nas-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=rustdesk-nas-target,target=/src/target \
     sqlite3 /tmp/rustdesk-build.sqlite3 < nas-sqlx-schema.sql && \
-    touch build.rs && \
+    (test -f src/version.rs || printf 'pub const VERSION: &str = "%s";\n' \
+        "$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | tr -d '\r' | head -1)" > src/version.rs) && \
     DATABASE_URL=sqlite:///tmp/rustdesk-build.sqlite3 \
     CARGO_HTTP_TIMEOUT=120 CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=5 \
     cargo build --locked --release --bin hbbs --bin hbbr --bin rustdesk-utils && \

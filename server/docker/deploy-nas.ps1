@@ -17,14 +17,32 @@ param(
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9.-]*\z')]
     [string] $RelayHost,
 
-    [switch] $UseNamedVolume
+    [switch] $UseNamedVolume,
+
+    [switch] $ExposeApi
 )
 
 $ErrorActionPreference = 'Stop'
 
 function Invoke-Checked {
     param([string] $Tool, [string[]] $Arguments)
-    & $Tool @Arguments
+    # Native tools write progress and warnings to stderr. Under
+    # $ErrorActionPreference = 'Stop', PowerShell 5.1 turns those lines into
+    # terminating errors, so a successful build would abort the script. Keep
+    # the preference local to this call and decide success by exit code.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Tool @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                Write-Host $_.ToString()
+            } else {
+                $_
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "$Tool exited with code $LASTEXITCODE. See the output above."
     }
@@ -58,18 +76,24 @@ $remoteTemp = "$DeployPath/.rustdesk-upload-$id"
 $archive = Join-Path $localTemp 'image.tar'
 $remoteTempCreated = $false
 $image = 'rustdesk-nas:local'
-$portEnv = ''
+$portEnv = @()
 if ($PortOffset -ne 0) {
     if (-not $RelayHost) {
         $RelayHost = ($Nas -split '@', 2)[-1]
     }
-    $portEnv = "RUSTDESK_API_PORT=$($PortOffset + 21114) RUSTDESK_NAT_PORT=$($PortOffset + 21115) " +
-        "RUSTDESK_ID_PORT=$($PortOffset + 21116) RUSTDESK_RELAY_PORT=$($PortOffset + 21117) " +
-        "RUSTDESK_ID_WS_PORT=$($PortOffset + 21118) RUSTDESK_RELAY_WS_PORT=$($PortOffset + 21119) "
+    $portEnv += "RUSTDESK_API_PORT=$($PortOffset + 21114)"
+    $portEnv += "RUSTDESK_NAT_PORT=$($PortOffset + 21115)"
+    $portEnv += "RUSTDESK_ID_PORT=$($PortOffset + 21116)"
+    $portEnv += "RUSTDESK_RELAY_PORT=$($PortOffset + 21117)"
+    $portEnv += "RUSTDESK_ID_WS_PORT=$($PortOffset + 21118)"
+    $portEnv += "RUSTDESK_RELAY_WS_PORT=$($PortOffset + 21119)"
 }
+$apiBind = if ($ExposeApi) { '0.0.0.0' } else { '127.0.0.1' }
+$portEnv += "RUSTDESK_API_BIND=$apiBind"
 if ($RelayHost) {
-    $portEnv += "RUSTDESK_RELAY_ADDRESS=${RelayHost}:$($PortOffset + 21117) "
+    $portEnv += "RUSTDESK_RELAY_ADDRESS=${RelayHost}:$($PortOffset + 21117)"
 }
+$envLines = ($portEnv | ForEach-Object { "'$_'" }) -join ' '
 $compose = "docker compose --env-file '$DeployPath/rustdesk.env' -f '$DeployPath/rustdesk.compose.yml' --project-directory '$DeployPath'"
 $stagedCompose = "docker compose --env-file '$remoteTemp/rustdesk.env' -f '$remoteTemp/nas.compose.yml' --project-directory '$DeployPath'"
 $uploads = @($archive, (Join-Path $PSScriptRoot 'nas.compose.yml'))
@@ -91,7 +115,7 @@ try {
     Write-Host 'Uploading the image and Compose file ...'
     Invoke-Checked $ssh ($sshArgs + "umask 077 && mkdir -p '$DeployPath/data' && mkdir '$remoteTemp'")
     $remoteTempCreated = $true
-    Invoke-Checked $ssh ($sshArgs + "umask 077 && printf '%s\n' $portEnv > '$remoteTemp/rustdesk.env'")
+    Invoke-Checked $ssh ($sshArgs + "umask 077 && printf '%s\n' $envLines > '$remoteTemp/rustdesk.env'")
     Invoke-Checked $scp ($scpArgs + $uploads + "${Nas}:${remoteTemp}/")
 
     Write-Host 'Starting hbbs and hbbr on the NAS ...'
