@@ -13,8 +13,9 @@ use hbb_common::log;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde_derive::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tower_http::cors::CorsLayer;
 
 const DEFAULT_REG_TIMEOUT_MS: i64 = 30_000;
@@ -22,19 +23,32 @@ const JWT_EXPIRATION_DAYS: i64 = 30;
 const SAME_ACCOUNT_TICKET_TTL_SECS: i64 = 60;
 const SAME_ACCOUNT_TICKET_PURPOSE: &str = "same_account_login";
 const MAX_KEYMAP_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const LOGIN_RATE_LIMIT_WINDOW_SECS: i64 = 300;
+const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
 
 #[derive(Clone)]
 struct ApiState {
     pm: PeerMap,
     jwt_secret: Arc<String>,
+    consumed_tickets: Arc<Mutex<HashMap<String, i64>>>,
+    revoked_tokens: Arc<Mutex<HashMap<String, i64>>>,
+    login_failures: Arc<Mutex<HashMap<String, Vec<i64>>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
     sub: String,
     username: String,
+    #[serde(default)]
+    jti: String,
+    #[serde(default = "default_token_version")]
+    ver: i64,
     exp: usize,
     iat: usize,
+}
+
+fn default_token_version() -> i64 {
+    1
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,6 +57,7 @@ struct SameAccountTicketClaims {
     target_peer_id: String,
     requester_peer_id: String,
     purpose: String,
+    jti: String,
     exp: usize,
     iat: usize,
 }
@@ -242,6 +257,14 @@ fn normalize_peer_id(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+fn strip_peer_server_suffix(raw: &str) -> String {
+    let clean = normalize_peer_id(raw);
+    match clean.split_once('@') {
+        Some((id, _)) => id.to_owned(),
+        None => clean,
+    }
+}
+
 fn issue_same_account_ticket(
     account_id: &str,
     target_peer_id: &str,
@@ -253,8 +276,9 @@ fn issue_same_account_ticket(
     let claims = SameAccountTicketClaims {
         sub: account_id.to_owned(),
         target_peer_id: target_peer_id.to_owned(),
-        requester_peer_id: requester_peer_id.to_owned(),
+        requester_peer_id: strip_peer_server_suffix(requester_peer_id),
         purpose: SAME_ACCOUNT_TICKET_PURPOSE.to_owned(),
+        jti: uuid::Uuid::new_v4().to_string(),
         exp: usize::try_from(exp).unwrap_or(usize::MAX),
         iat: usize::try_from(now.timestamp()).unwrap_or(0),
     };
@@ -272,6 +296,8 @@ fn issue_token(account: &AccountRecord, secret: &str) -> Result<String, String> 
     let claims = Claims {
         sub: account.id.clone(),
         username: account.username.clone(),
+        jti: uuid::Uuid::new_v4().to_string(),
+        ver: account.token_version,
         exp: usize::try_from(exp).unwrap_or(usize::MAX),
         iat: usize::try_from(now.timestamp()).unwrap_or(0),
     };
@@ -308,8 +334,18 @@ async fn authenticate(headers: &HeaderMap, state: &ApiState) -> Result<AccountRe
     )
     .map_err(|_| json_error(StatusCode::UNAUTHORIZED, "登录凭证无效或已过期"))?;
 
+    if !data.claims.jti.is_empty() {
+        if let Ok(mut revoked) = state.revoked_tokens.lock() {
+            let now_ts = Utc::now().timestamp();
+            revoked.retain(|_, exp_ts| *exp_ts > now_ts);
+            if revoked.contains_key(&data.claims.jti) {
+                return Err(json_error(StatusCode::UNAUTHORIZED, "登录凭证已注销，请重新登录"));
+            }
+        }
+    }
     match state.pm.db.get_account_by_id(&data.claims.sub).await {
-        Ok(Some(account)) => Ok(account),
+        Ok(Some(account)) if data.claims.ver == account.token_version => Ok(account),
+        Ok(Some(_)) => Err(json_error(StatusCode::UNAUTHORIZED, "账号密码已变更，请重新登录")),
         Ok(None) => Err(json_error(StatusCode::UNAUTHORIZED, "账号不存在")),
         Err(err) => {
             log::error!("Database error authenticating account: {}", err);
@@ -401,9 +437,23 @@ async fn handle_login(
     if username.is_empty() || payload.password.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "请输入账号和密码");
     }
+    let rate_key = username.to_lowercase();
+    let now_ts = Utc::now().timestamp();
+    if let Ok(mut map) = state.login_failures.lock() {
+        let entry = map.entry(rate_key.clone()).or_default();
+        entry.retain(|ts| now_ts - *ts < LOGIN_RATE_LIMIT_WINDOW_SECS);
+        if entry.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, "登录失败次数过多，请 5 分钟后再试");
+        }
+    }
     let account = match state.pm.db.get_account_by_username(&username).await {
         Ok(Some(acc)) => acc,
-        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, "账号或密码错误"),
+        Ok(None) => {
+            if let Ok(mut map) = state.login_failures.lock() {
+                map.entry(rate_key).or_default().push(now_ts);
+            }
+            return json_error(StatusCode::UNAUTHORIZED, "账号或密码错误");
+        }
         Err(err) => {
             log::error!("Failed to query account on login: {}", err);
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误");
@@ -411,7 +461,13 @@ async fn handle_login(
     };
     let verified = bcrypt::verify(&payload.password, &account.password_hash).unwrap_or(false);
     if !verified {
+        if let Ok(mut map) = state.login_failures.lock() {
+            map.entry(rate_key).or_default().push(now_ts);
+        }
         return json_error(StatusCode::UNAUTHORIZED, "账号或密码错误");
+    }
+    if let Ok(mut map) = state.login_failures.lock() {
+        map.remove(&rate_key);
     }
 
     if !payload.id.trim().is_empty() {
@@ -470,7 +526,25 @@ async fn handle_current_user(
     Json(UserResponse::from(&account)).into_response()
 }
 
-async fn handle_logout() -> Response {
+async fn handle_logout(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(token) = extract_bearer_token(&headers) {
+        let validation = Validation::new(Algorithm::HS256);
+        if let Ok(data) = decode::<Claims>(
+            &token,
+            &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
+            &validation,
+        ) {
+            if !data.claims.jti.is_empty() {
+                if let Ok(mut revoked) = state.revoked_tokens.lock() {
+                    let exp_ts = i64::try_from(data.claims.exp).unwrap_or(i64::MAX);
+                    revoked.insert(data.claims.jti, exp_ts);
+                }
+            }
+        }
+    }
     Json(json!({ "status": "ok" })).into_response()
 }
 
@@ -687,12 +761,24 @@ async fn handle_verify_same_account_ticket(
     {
         return json_error(StatusCode::FORBIDDEN, "免密票据与当前账号或设备不匹配");
     }
-    let requester_peer_id = normalize_peer_id(&payload.requester_peer_id);
+    let requester_peer_id = strip_peer_server_suffix(&payload.requester_peer_id);
     if !decoded.requester_peer_id.is_empty()
         && !requester_peer_id.is_empty()
         && decoded.requester_peer_id != requester_peer_id
     {
         return json_error(StatusCode::FORBIDDEN, "免密票据与发起端设备不匹配");
+    }
+    if decoded.jti.trim().is_empty() {
+        return json_error(StatusCode::FORBIDDEN, "免密票据缺少唯一标识");
+    }
+    if let Ok(mut consumed) = state.consumed_tickets.lock() {
+        let now_ts = Utc::now().timestamp();
+        consumed.retain(|_, exp_ts| *exp_ts > now_ts);
+        if consumed.contains_key(&decoded.jti) {
+            return json_error(StatusCode::FORBIDDEN, "免密票据已使用，请重新发起连接");
+        }
+        let exp_ts = i64::try_from(decoded.exp).unwrap_or(now_ts + SAME_ACCOUNT_TICKET_TTL_SECS);
+        consumed.insert(decoded.jti, exp_ts);
     }
     match state
         .pm
@@ -1011,6 +1097,9 @@ pub(crate) async fn start_api_server(bind_addr: Option<IpAddr>, api_port: u16, p
     let state = ApiState {
         pm,
         jwt_secret: Arc::new(load_or_create_jwt_secret()),
+        consumed_tickets: Arc::new(Mutex::new(HashMap::new())),
+        revoked_tokens: Arc::new(Mutex::new(HashMap::new())),
+        login_failures: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = build_router(state);
     log::info!("Listening on http {} for account & device sync API", addr);

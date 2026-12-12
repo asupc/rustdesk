@@ -479,8 +479,14 @@ final class KeyMappingPlan {
                 for (int i = 0; i < remotePlans.length(); i++) {
                     JSONObject item = remotePlans.optJSONObject(i);
                     if (item == null) continue;
-                    String id = item.optString("id", "").trim();
-                    if (!id.isEmpty()) byId.put(id, item);
+                    try {
+                        KeyMappingPlan validated = read(item);
+                        if (validated != null && !DEFAULT_ID.equals(validated.id)) {
+                            byId.put(validated.id, validated.json());
+                        }
+                    } catch (JSONException ignored) {
+                        // 忽略远端格式异常的单条方案，避免破坏本地已有方案
+                    }
                 }
             }
             JSONArray merged = new JSONArray();

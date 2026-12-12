@@ -762,7 +762,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     private void handlePasswordRequired() {
-        String targetId = HomeView.normalizePeerId(connectedId == null ? "" : connectedId);
+        String targetId = HomeView.normalizePeerId(peerId == null ? "" : peerId);
         if (isAccountLoggedIn() && !triedSameAccountTicket && passwordlessPeerIds.contains(targetId)) {
             String baseUrl = resolveApiBaseUrl();
             String token = accountToken;
@@ -774,7 +774,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                             baseUrl, token, targetId, "");
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed() || connection == null) return;
-                        String currentTarget = HomeView.normalizePeerId(connectedId == null ? "" : connectedId);
+                        String currentTarget = HomeView.normalizePeerId(peerId == null ? "" : peerId);
                         if (!targetId.equals(currentTarget)) return;
                         if (res.ok() && !res.ticket().isEmpty()) {
                             connection.authenticate(0, "", "", SAME_ACCOUNT_TICKET_PREFIX + res.ticket());

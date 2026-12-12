@@ -52,6 +52,7 @@ pub struct AccountRecord {
     pub username: String,
     pub password_hash: String,
     pub display_name: String,
+    pub token_version: i64,
 }
 
 #[derive(Clone, Debug, Default, sqlx::FromRow)]
@@ -122,6 +123,7 @@ impl Database {
                 username varchar(64) not null unique,
                 password_hash varchar(255) not null,
                 display_name varchar(128) not null default '',
+                token_version integer not null default 1,
                 created_at datetime not null default(current_timestamp),
                 updated_at datetime not null default(current_timestamp)
             );
@@ -147,7 +149,12 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
-        // Safe migration for existing databases created before allow_same_account_passwordless.
+        // Safe migrations for existing databases.
+        let _ = sqlx::query(
+            "alter table account add column token_version integer not null default 1",
+        )
+        .execute(self.pool.get().await?.deref_mut())
+        .await;
         let _ = sqlx::query(
             "alter table account_device add column allow_same_account_passwordless integer not null default 0",
         )
@@ -227,12 +234,13 @@ impl Database {
             username: username.to_owned(),
             password_hash: password_hash.to_owned(),
             display_name: display_name.to_owned(),
+            token_version: 1,
         })
     }
 
     pub async fn get_account_by_username(&self, username: &str) -> ResultType<Option<AccountRecord>> {
         let row = sqlx::query_as::<_, AccountRecord>(
-            "select id, username, password_hash, display_name from account where username = ?",
+            "select id, username, password_hash, display_name, token_version from account where username = ?",
         )
         .bind(username)
         .fetch_optional(self.pool.get().await?.deref_mut())
@@ -242,7 +250,7 @@ impl Database {
 
     pub async fn get_account_by_id(&self, id: &str) -> ResultType<Option<AccountRecord>> {
         let row = sqlx::query_as::<_, AccountRecord>(
-            "select id, username, password_hash, display_name from account where id = ?",
+            "select id, username, password_hash, display_name, token_version from account where id = ?",
         )
         .bind(id)
         .fetch_optional(self.pool.get().await?.deref_mut())
@@ -252,7 +260,7 @@ impl Database {
 
     pub async fn list_accounts(&self) -> ResultType<Vec<AccountRecord>> {
         let rows = sqlx::query_as::<_, AccountRecord>(
-            "select id, username, password_hash, display_name from account order by username asc",
+            "select id, username, password_hash, display_name, token_version from account order by username asc",
         )
         .fetch_all(self.pool.get().await?.deref_mut())
         .await?;
@@ -265,7 +273,7 @@ impl Database {
         password_hash: &str,
     ) -> ResultType<bool> {
         let res = sqlx::query(
-            "update account set password_hash = ?, updated_at = current_timestamp where username = ?",
+            "update account set password_hash = ?, token_version = token_version + 1, updated_at = current_timestamp where username = ?",
         )
         .bind(password_hash)
         .bind(username)

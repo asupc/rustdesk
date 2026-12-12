@@ -3275,13 +3275,19 @@ impl Connection<'_> {
                 .ok()
                 .and_then(|s| s.strip_prefix(crate::client::SAME_ACCOUNT_TICKET_PREFIX))
             {
+                let (failure, res) = self.check_failure(0).await;
+                if !res {
+                    return true;
+                }
                 if self.verify_same_account_ticket(ticket, &lr.my_id).await {
+                    self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     if !self.send_logon_response_and_keep_alive().await {
                         return false;
                     }
                     self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
                     return true;
                 } else {
+                    self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
                     self.try_start_cm(lr.my_id, lr.my_name, false);
