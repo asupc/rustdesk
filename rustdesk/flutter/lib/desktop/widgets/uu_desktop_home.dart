@@ -289,42 +289,6 @@ Future<void> showUuRenameDeviceDialog(
   nameCtrl.dispose();
 }
 
-class _SegmentButton extends StatelessWidget {
-  final String label;
-  final bool active;
-  final VoidCallback onTap;
-
-  const _SegmentButton({
-    required this.label,
-    required this.active,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(9),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        decoration: BoxDecoration(
-          color: active ? UuColors.card : Colors.transparent,
-          borderRadius: BorderRadius.circular(9),
-        ),
-        child: Text(
-          label,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: active ? UuColors.brand : UuColors.secondary,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// 桌面端左侧简化侧边栏：本机设备（ID/密码仅本地校验）+ 账号同步卡片 + 快捷设置入口。
 class UuDesktopLeftRail extends StatefulWidget {
   const UuDesktopLeftRail({Key? key}) : super(key: key);

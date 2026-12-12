@@ -2694,18 +2694,25 @@ impl Connection<'_> {
             let custom = Config::get_option("custom-rendezvous-server");
             let custom = custom.trim();
             if !custom.is_empty() {
-                let host = custom
+                let authority = custom
                     .trim_start_matches("http://")
                     .trim_start_matches("https://")
                     .split('/')
                     .next()
                     .unwrap_or("")
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
                     .trim();
-                if !host.is_empty() {
-                    api_base = format!("http://{}:21114", host);
+                let formatted_host = if let Some(rest) = authority.strip_prefix('[') {
+                    rest.split(']')
+                        .next()
+                        .map(|h| format!("[{}]", h.trim()))
+                        .unwrap_or_default()
+                } else if authority.matches(':').count() > 1 {
+                    format!("[{}]", authority)
+                } else {
+                    authority.split(':').next().unwrap_or("").trim().to_owned()
+                };
+                if !formatted_host.is_empty() {
+                    api_base = format!("http://{}:21114", formatted_host);
                 }
             }
         }
