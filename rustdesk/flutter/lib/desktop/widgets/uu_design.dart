@@ -285,10 +285,11 @@ InputDecoration uuDialogInputDecoration({
 class UuDialogFrame extends StatelessWidget {
   final String title;
   final String? subtitle;
-  final Widget content;
+  final Widget? content;
   final String cancelLabel;
   final String confirmLabel;
   final bool busy;
+  final bool destructive;
   final VoidCallback onCancel;
   final VoidCallback onConfirm;
 
@@ -296,10 +297,11 @@ class UuDialogFrame extends StatelessWidget {
     Key? key,
     required this.title,
     this.subtitle,
-    required this.content,
+    this.content,
     this.cancelLabel = '取消',
     required this.confirmLabel,
     this.busy = false,
+    this.destructive = false,
     required this.onCancel,
     required this.onConfirm,
   }) : super(key: key);
@@ -347,8 +349,10 @@ class UuDialogFrame extends StatelessWidget {
                       ),
                     ),
                   ],
-                  const SizedBox(height: 18),
-                  content,
+                  if (content != null) ...[
+                    const SizedBox(height: 18),
+                    content!,
+                  ],
                 ],
               ),
             ),
@@ -393,7 +397,7 @@ class UuDialogFrame extends StatelessWidget {
                                 height: 18,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
-                                  color: p.brand,
+                                  color: destructive ? p.error : p.brand,
                                 ),
                               )
                             : Text(
@@ -401,7 +405,7 @@ class UuDialogFrame extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 15,
                                   fontWeight: FontWeight.w700,
-                                  color: p.brand,
+                                  color: destructive ? p.error : p.brand,
                                 ),
                               ),
                       ),
@@ -415,4 +419,31 @@ class UuDialogFrame extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 通用二次确认弹窗（自动适配深浅色主题，支持危险操作高亮确认按钮）。
+Future<bool> showUuConfirmDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+  String cancelLabel = '取消',
+  String confirmLabel = '确认',
+  bool destructive = true,
+}) async {
+  final result = await showDialog<bool>(
+    context: context,
+    barrierDismissible: true,
+    builder: (dialogContext) {
+      return UuDialogFrame(
+        title: title,
+        subtitle: message,
+        cancelLabel: cancelLabel,
+        confirmLabel: confirmLabel,
+        destructive: destructive,
+        onCancel: () => Navigator.of(dialogContext).pop(false),
+        onConfirm: () => Navigator.of(dialogContext).pop(true),
+      );
+    },
+  );
+  return result == true;
 }

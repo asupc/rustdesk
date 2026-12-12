@@ -830,6 +830,15 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                       InkWell(
                         borderRadius: BorderRadius.circular(8),
                         onTap: () async {
+                          final confirmed = await showUuConfirmDialog(
+                            context,
+                            title: '确认退出账号',
+                            message:
+                                '退出后将停止多端设备列表同步，本机仍可免登录使用自建中转服务。',
+                            confirmLabel: '确认退出',
+                            destructive: true,
+                          );
+                          if (!confirmed) return;
                           await sync.logout();
                           showToast('已退出账号，仍可免登录使用中转服务');
                         },
@@ -1565,6 +1574,15 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                 icon: Icon(Icons.delete_outline_rounded,
                     size: 16, color: p.secondary),
                 onPressed: () async {
+                  final confirmed = await showUuConfirmDialog(
+                    context,
+                    title: '确认移除设备',
+                    message:
+                        '确定要将「${dev.name}」（ID $displayId）从账号同步列表中移除吗？',
+                    confirmLabel: '确认移除',
+                    destructive: true,
+                  );
+                  if (!confirmed) return;
                   final err =
                       await gFFI.accountSyncModel.deleteDevice(dev.id);
                   if (err != null) {
