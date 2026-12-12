@@ -32,6 +32,7 @@ Future<void> showUuAuthDialog(BuildContext context) async {
     builder: (dialogContext) {
       return StatefulBuilder(
         builder: (ctx, setModalState) {
+          final p = UuPalette.of(ctx);
           Future<void> submit() async {
             final u = userCtrl.text.trim();
             final p = passCtrl.text;
@@ -71,35 +72,37 @@ Future<void> showUuAuthDialog(BuildContext context) async {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
+                Text(
                   '账号',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.secondary,
+                    color: p.secondary,
                   ),
                 ),
                 const SizedBox(height: 6),
                 TextField(
                   controller: userCtrl,
+                  style: TextStyle(color: p.ink),
                   autofocus: true,
-                  decoration: uuDialogInputDecoration(hint: '输入服务端分配的用户名'),
+                  decoration: uuDialogInputDecoration(context: ctx, hint: '输入服务端分配的用户名'),
                   textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   '账号密码',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.secondary,
+                    color: p.secondary,
                   ),
                 ),
                 const SizedBox(height: 6),
                 TextField(
                   controller: passCtrl,
+                  style: TextStyle(color: p.ink),
                   obscureText: true,
-                  decoration: uuDialogInputDecoration(hint: '输入账号密码'),
+                  decoration: uuDialogInputDecoration(context: ctx, hint: '输入账号密码'),
                   textInputAction: TextInputAction.done,
                   onSubmitted: (_) {
                     if (!busy) submit();
@@ -109,18 +112,18 @@ Future<void> showUuAuthDialog(BuildContext context) async {
                   const SizedBox(height: 10),
                   Text(
                     errorText!,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12,
-                      color: UuColors.error,
+                      color: p.error,
                     ),
                   ),
                 ],
                 const SizedBox(height: 10),
-                const Text(
+                Text(
                   '如需新账号，请联系管理员在服务端执行 rustdesk-utils account add 创建。',
                   style: TextStyle(
                     fontSize: 11,
-                    color: UuColors.secondary,
+                    color: p.secondary,
                   ),
                 ),
               ],
@@ -147,6 +150,7 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
     builder: (dialogContext) {
       return StatefulBuilder(
         builder: (ctx, setModalState) {
+          final p = UuPalette.of(ctx);
           void submit() {
             final cleanId = normalizeUuPeerId(idCtrl.text);
             if (cleanId.isEmpty) {
@@ -171,37 +175,40 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
+                Text(
                   '设备 ID',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.secondary,
+                    color: p.secondary,
                   ),
                 ),
                 const SizedBox(height: 6),
                 TextField(
                   controller: idCtrl,
+                  style: TextStyle(color: p.ink),
                   autofocus: true,
                   decoration: uuDialogInputDecoration(
+                    context: ctx,
                     hint: '例如 123 456 789',
                     errorText: errorText,
                   ),
                   textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   '设备备注（可选）',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.secondary,
+                    color: p.secondary,
                   ),
                 ),
                 const SizedBox(height: 6),
                 TextField(
                   controller: aliasCtrl,
-                  decoration: uuDialogInputDecoration(hint: '例如 办公室台式机'),
+                  style: TextStyle(color: p.ink),
+                  decoration: uuDialogInputDecoration(context: ctx, hint: '例如 办公室台式机'),
                   textInputAction: TextInputAction.done,
                   onSubmitted: (_) => submit(),
                 ),
@@ -229,6 +236,7 @@ Future<void> showUuRenameDeviceDialog(
     builder: (dialogContext) {
       return StatefulBuilder(
         builder: (ctx, setModalState) {
+          final p = UuPalette.of(ctx);
           Future<void> submit() async {
             final next = nameCtrl.text.trim();
             setModalState(() {
@@ -259,19 +267,21 @@ Future<void> showUuRenameDeviceDialog(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
+                Text(
                   '设备名称',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.secondary,
+                    color: p.secondary,
                   ),
                 ),
                 const SizedBox(height: 6),
                 TextField(
                   controller: nameCtrl,
+                  style: TextStyle(color: p.ink),
                   autofocus: true,
                   decoration: uuDialogInputDecoration(
+                    context: ctx,
                     hint: '留空则显示设备 ID',
                     errorText: errorText,
                   ),
@@ -310,12 +320,13 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     final isOutgoingOnly = bind.isOutgoingOnly();
     return ChangeNotifierProvider.value(
       value: gFFI.serverModel,
       child: Container(
         width: 276,
-        color: UuColors.card,
+        color: p.card,
         child: Column(
           children: [
             Expanded(
@@ -335,7 +346,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                 ),
               ),
             ),
-            const Divider(height: 1, thickness: 1, color: UuColors.border),
+            Divider(height: 1, thickness: 1, color: p.border),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
               child: Column(
@@ -361,6 +372,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
   }
 
   Widget _buildBrandHeader(BuildContext context) {
+    final p = UuPalette.of(context);
     return Row(
       children: [
         ClipRRect(
@@ -374,7 +386,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
               width: 32,
               height: 32,
               decoration: BoxDecoration(
-                color: UuColors.blue,
+                color: p.blue,
                 borderRadius: BorderRadius.circular(9),
               ),
               child: const Icon(
@@ -386,13 +398,13 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
           ),
         ),
         const SizedBox(width: 9),
-        const Expanded(
+        Expanded(
           child: Text(
             'uuRustDesk',
             style: TextStyle(
               fontSize: 15,
               fontWeight: FontWeight.w700,
-              color: UuColors.ink,
+              color: p.ink,
             ),
             overflow: TextOverflow.ellipsis,
           ),
@@ -402,8 +414,8 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
           if (status == SvcStatus.ready) {
             return UuStatusPill(
               text: '已连接',
-              color: UuColors.success,
-              background: UuColors.successTint,
+              color: p.success,
+              background: p.successTint,
               icon: Icons.check_rounded,
               onTap: () => showServerSettings(gFFI.dialogManager, (fn) { if (mounted) setState(fn); }),
             );
@@ -411,16 +423,16 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
           if (status == SvcStatus.connecting) {
             return UuStatusPill(
               text: '连接中',
-              color: UuColors.blue,
-              background: UuColors.tint,
+              color: p.blue,
+              background: p.tint,
               icon: Icons.sync_rounded,
               onTap: () => showServerSettings(gFFI.dialogManager, (fn) { if (mounted) setState(fn); }),
             );
           }
           return UuStatusPill(
             text: '未就绪',
-            color: UuColors.secondary,
-            background: UuColors.neutralTint,
+            color: p.secondary,
+            background: p.neutralTint,
             icon: Icons.settings_outlined,
             onTap: () => showServerSettings(gFFI.dialogManager, (fn) { if (mounted) setState(fn); }),
           );
@@ -432,6 +444,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
   Widget _buildLocalDeviceCard(BuildContext context) {
     return Consumer<ServerModel>(
       builder: (context, model, _) {
+        final p = UuPalette.of(context);
         final rawId = model.serverId.text;
         final displayId = rawId.trim().isEmpty ? '获取中...' : formatUuPeerId(rawId);
         final pwd = model.serverPasswd.text;
@@ -440,9 +453,9 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
         return Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: UuColors.page,
+            color: p.page,
             borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: UuColors.border),
+            border: Border.all(color: p.border),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -450,28 +463,28 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text(
+                  Text(
                     '本机设备',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
-                      color: UuColors.secondary,
+                      color: p.secondary,
                     ),
                   ),
                   Obx(() {
                     final ready = stateGlobal.svcStatus.value == SvcStatus.ready;
                     return UuStatusPill(
                       text: ready ? '就绪' : '连接中',
-                      color: ready ? UuColors.success : UuColors.blue,
-                      background: ready ? UuColors.successTint : UuColors.tint,
+                      color: ready ? p.success : p.blue,
+                      background: ready ? p.successTint : p.tint,
                     );
                   }),
                 ],
               ),
               const SizedBox(height: 10),
-              const Text(
+              Text(
                 '设备 ID',
-                style: TextStyle(fontSize: 11, color: UuColors.secondary),
+                style: TextStyle(fontSize: 11, color: p.secondary),
               ),
               const SizedBox(height: 4),
               Row(
@@ -479,11 +492,11 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                   Expanded(
                     child: SelectableText(
                       displayId,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.w700,
                         letterSpacing: 0.6,
-                        color: UuColors.ink,
+                        color: p.ink,
                       ),
                     ),
                   ),
@@ -497,28 +510,28 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                     child: Container(
                       padding: const EdgeInsets.all(6),
                       decoration: BoxDecoration(
-                        color: UuColors.tint,
+                        color: p.tint,
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      child: const Icon(
+                      child: Icon(
                         Icons.copy_rounded,
                         size: 15,
-                        color: UuColors.blue,
+                        color: p.blue,
                       ),
                     ),
                   ),
                 ],
               ),
-              const Padding(
+              Padding(
                 padding: EdgeInsets.symmetric(vertical: 10),
-                child: Divider(height: 1, color: UuColors.border),
+                child: Divider(height: 1, color: p.border),
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text(
+                  Text(
                     '验证密码',
-                    style: TextStyle(fontSize: 11, color: UuColors.secondary),
+                    style: TextStyle(fontSize: 11, color: p.secondary),
                   ),
                   Row(
                     children: [
@@ -554,15 +567,15 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                 showOneTime
                     ? (_showPassword ? pwd : '••••••••')
                     : '已启用固定密码 / 手动确认',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
                   letterSpacing: 1.2,
-                  color: UuColors.ink,
+                  color: p.ink,
                 ),
               ),
               const SizedBox(height: 8),
-              const Row(
+              Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Padding(
@@ -570,7 +583,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                     child: Icon(
                       Icons.verified_user_outlined,
                       size: 13,
-                      color: UuColors.success,
+                      color: p.success,
                     ),
                   ),
                   SizedBox(width: 5),
@@ -579,7 +592,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                       '仅本机校验，绝不上传至服务端',
                       style: TextStyle(
                         fontSize: 11,
-                        color: UuColors.secondary,
+                        color: p.secondary,
                         height: 1.3,
                       ),
                     ),
@@ -594,6 +607,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
   }
 
   Widget _buildAccountCard(BuildContext context) {
+    final p = UuPalette.of(context);
     return Obx(() {
       final sync = gFFI.accountSyncModel;
       final loggedIn = sync.isLoggedIn;
@@ -603,9 +617,9 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
       return Container(
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
-          color: UuColors.card,
+          color: p.card,
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: UuColors.border),
+          border: Border.all(color: p.border),
         ),
         child: loggedIn
             ? Column(
@@ -617,16 +631,16 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                         width: 38,
                         height: 38,
                         decoration: BoxDecoration(
-                          color: UuColors.tint,
+                          color: p.tint,
                           borderRadius: BorderRadius.circular(11),
                         ),
                         child: Center(
                           child: Text(
                             sync.username.value.substring(0, 1).toUpperCase(),
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.w700,
-                              color: UuColors.blue,
+                              color: p.blue,
                             ),
                           ),
                         ),
@@ -640,10 +654,10 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                               sync.username.value,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 14,
                                 fontWeight: FontWeight.w600,
-                                color: UuColors.ink,
+                                color: p.ink,
                               ),
                             ),
                             const SizedBox(height: 2),
@@ -651,9 +665,9 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                               isSyncing
                                   ? '正在同步设备...'
                                   : '已登录 · 同步 $count 台设备',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 11,
-                                color: UuColors.success,
+                                color: p.success,
                               ),
                             ),
                           ],
@@ -676,16 +690,16 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                           child: Container(
                             padding: const EdgeInsets.symmetric(vertical: 7),
                             decoration: BoxDecoration(
-                              color: UuColors.tint,
+                              color: p.tint,
                               borderRadius: BorderRadius.circular(8),
                             ),
-                            child: const Text(
+                            child: Text(
                               '立即同步',
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
-                                color: UuColors.blue,
+                                color: p.blue,
                               ),
                             ),
                           ),
@@ -702,15 +716,15 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 12, vertical: 7),
                           decoration: BoxDecoration(
-                            color: UuColors.page,
+                            color: p.page,
                             borderRadius: BorderRadius.circular(8),
                           ),
-                          child: const Text(
+                          child: Text(
                             '退出',
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w500,
-                              color: UuColors.secondary,
+                              color: p.secondary,
                             ),
                           ),
                         ),
@@ -722,13 +736,13 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     decoration: BoxDecoration(
-                      color: UuColors.page,
+                      color: p.page,
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: UuColors.border),
+                      border: Border.all(color: p.border),
                     ),
                     child: Row(
                       children: [
-                        const Expanded(
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -737,7 +751,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
-                                  color: UuColors.ink,
+                                  color: p.ink,
                                 ),
                               ),
                               SizedBox(height: 1),
@@ -745,7 +759,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                                 '允许同一账号的其他设备免输设备密码连接本机',
                                 style: TextStyle(
                                   fontSize: 10,
-                                  color: UuColors.secondary,
+                                  color: p.secondary,
                                 ),
                               ),
                             ],
@@ -755,7 +769,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                           scale: 0.82,
                           child: Switch(
                             value: sync.allowSameAccountPasswordless.value,
-                            activeColor: UuColors.blue,
+                            activeColor: p.blue,
                             onChanged: (val) async {
                               await sync.setAllowSameAccountPasswordless(val);
                               showToast(val
@@ -778,17 +792,17 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                         width: 36,
                         height: 36,
                         decoration: BoxDecoration(
-                          color: UuColors.page,
+                          color: p.page,
                           borderRadius: BorderRadius.circular(10),
                         ),
-                        child: const Icon(
+                        child: Icon(
                           Icons.person_outline_rounded,
                           size: 19,
-                          color: UuColors.secondary,
+                          color: p.secondary,
                         ),
                       ),
                       const SizedBox(width: 10),
-                      const Expanded(
+                      Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -797,7 +811,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: UuColors.ink,
+                                color: p.ink,
                               ),
                             ),
                             SizedBox(height: 2),
@@ -805,7 +819,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                               '免登录可用中转，登录同步设备',
                               style: TextStyle(
                                 fontSize: 11,
-                                color: UuColors.secondary,
+                                color: p.secondary,
                               ),
                             ),
                           ],
@@ -820,16 +834,16 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                     child: Container(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       decoration: BoxDecoration(
-                        color: UuColors.tint,
+                        color: p.tint,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Text(
+                      child: Text(
                         '登录账号',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: UuColors.blue,
+                          color: p.blue,
                         ),
                       ),
                     ),
@@ -849,6 +863,7 @@ class _TinyLinkButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     return InkWell(
       borderRadius: BorderRadius.circular(6),
       onTap: onTap,
@@ -856,10 +871,10 @@ class _TinyLinkButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
         child: Text(
           label,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w500,
-            color: UuColors.blue,
+            color: p.blue,
           ),
         ),
       ),
@@ -880,6 +895,7 @@ class _SidebarActionItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
@@ -887,22 +903,22 @@ class _SidebarActionItem extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
         child: Row(
           children: [
-            Icon(icon, size: 17, color: UuColors.secondary),
+            Icon(icon, size: 17, color: p.secondary),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
                 label,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w500,
-                  color: UuColors.ink,
+                  color: p.ink,
                 ),
               ),
             ),
-            const Icon(
+            Icon(
               Icons.chevron_right_rounded,
               size: 16,
-              color: UuColors.secondary,
+              color: p.secondary,
             ),
           ],
         ),
@@ -1019,8 +1035,9 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     return Container(
-      color: UuColors.page,
+      color: p.page,
       padding: const EdgeInsets.fromLTRB(24, 22, 24, 16),
       child: Obx(() {
         final sync = gFFI.accountSyncModel;
@@ -1034,12 +1051,12 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
             // 顶部标题与连接按钮
             Row(
               children: [
-                const Text(
+                Text(
                   '我的设备',
                   style: TextStyle(
                     fontSize: 24,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.ink,
+                    color: p.ink,
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -1047,8 +1064,8 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                   text: loggedIn
                       ? '账号已同步 · ${syncedList.length} 台'
                       : '未登录 · 仅本机记录',
-                  color: loggedIn ? UuColors.blue : UuColors.secondary,
-                  background: loggedIn ? UuColors.tint : UuColors.neutralTint,
+                  color: loggedIn ? p.blue : p.secondary,
+                  background: loggedIn ? p.tint : p.neutralTint,
                 ),
                 const Spacer(),
                 ElevatedButton.icon(
@@ -1059,7 +1076,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                     style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                   ),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: UuColors.blue,
+                    backgroundColor: p.blue,
                     foregroundColor: Colors.white,
                     elevation: 0,
                     padding: const EdgeInsets.symmetric(
@@ -1083,32 +1100,32 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                       controller: _searchCtrl,
                       onChanged: (v) => setState(() => _query = v),
                       style:
-                          const TextStyle(fontSize: 13, color: UuColors.ink),
+                          TextStyle(fontSize: 13, color: p.ink),
                       decoration: InputDecoration(
                         hintText: '搜索设备名称或设备 ID...',
-                        hintStyle: const TextStyle(
-                            fontSize: 13, color: UuColors.hint),
-                        prefixIcon: const Icon(Icons.search_rounded,
-                            size: 18, color: UuColors.secondary),
+                        hintStyle: TextStyle(
+                            fontSize: 13, color: p.hint),
+                        prefixIcon: Icon(Icons.search_rounded,
+                            size: 18, color: p.secondary),
                         filled: true,
-                        fillColor: UuColors.card,
+                        fillColor: p.card,
                         isDense: true,
                         contentPadding: const EdgeInsets.symmetric(
                             horizontal: 12, vertical: 11),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
                           borderSide:
-                              const BorderSide(color: UuColors.border),
+                              BorderSide(color: p.border),
                         ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
                           borderSide:
-                              const BorderSide(color: UuColors.border),
+                              BorderSide(color: p.border),
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: const BorderSide(
-                              color: UuColors.blue, width: 1.5),
+                          borderSide: BorderSide(
+                              color: p.blue, width: 1.5),
                         ),
                       ),
                     ),
@@ -1149,12 +1166,12 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
+                Text(
                   '设备列表',
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.ink,
+                    color: p.ink,
                   ),
                 ),
                 InkWell(
@@ -1166,17 +1183,17 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                     }
                     showToast('设备列表与状态已刷新');
                   },
-                  child: const Padding(
+                  child: Padding(
                     padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                     child: Row(
                       children: [
                         Icon(Icons.refresh_rounded,
-                            size: 14, color: UuColors.secondary),
+                            size: 14, color: p.secondary),
                         SizedBox(width: 4),
                         Text(
                           '刷新状态',
                           style: TextStyle(
-                              fontSize: 12, color: UuColors.secondary),
+                              fontSize: 12, color: p.secondary),
                         ),
                       ],
                     ),
@@ -1190,21 +1207,21 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
             Expanded(
               child: Container(
                 decoration: BoxDecoration(
-                  color: UuColors.card,
+                  color: p.card,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: UuColors.border),
+                  border: Border.all(color: p.border),
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: devices.isEmpty
                     ? _buildEmptyState(context, loggedIn)
                     : ListView.separated(
                         itemCount: devices.length,
-                        separatorBuilder: (_, __) => const Padding(
+                        separatorBuilder: (_, __) => Padding(
                           padding: EdgeInsets.only(left: 70, right: 16),
                           child: Divider(
                               height: 1,
                               thickness: 1,
-                              color: UuColors.border),
+                              color: p.border),
                         ),
                         itemBuilder: (_, index) =>
                             _buildDeviceRow(context, devices[index]),
@@ -1212,9 +1229,9 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
               ),
             ),
             const SizedBox(height: 10),
-            const Text(
+            Text(
               '提示：点击设备即可发起连接；服务端仅同步设备 ID、名称与在线状态，不保存设备验证密码。',
-              style: TextStyle(fontSize: 11, color: UuColors.secondary),
+              style: TextStyle(fontSize: 11, color: p.secondary),
             ),
           ],
         );
@@ -1223,6 +1240,7 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
   }
 
   Widget _buildEmptyState(BuildContext context, bool loggedIn) {
+    final p = UuPalette.of(context);
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -1231,18 +1249,18 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
           children: [
             const UuDeviceIconTile(platform: 'windows', size: 62),
             const SizedBox(height: 14),
-            const Text(
+            Text(
               '暂无设备记录',
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.w600,
-                color: UuColors.ink,
+                color: p.ink,
               ),
             ),
             const SizedBox(height: 6),
             Text(
               loggedIn ? '尝试切换筛选条件，或添加新设备' : '免登录可直接连接设备，登录后可同步名下设备',
-              style: const TextStyle(fontSize: 12, color: UuColors.secondary),
+              style: TextStyle(fontSize: 12, color: p.secondary),
             ),
             const SizedBox(height: 16),
             InkWell(
@@ -1252,15 +1270,15 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
                 decoration: BoxDecoration(
-                  color: UuColors.tint,
+                  color: p.tint,
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: const Text(
+                child: Text(
                   '连接新设备',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.blue,
+                    color: p.blue,
                   ),
                 ),
               ),
@@ -1272,10 +1290,11 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
   }
 
   Widget _buildDeviceRow(BuildContext context, _DisplayDevice dev) {
+    final p = UuPalette.of(context);
     final displayId = formatUuPeerId(dev.id);
     return InkWell(
       onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
-      hoverColor: const Color(0xFFF8FAFD),
+      hoverColor: p.cardHover,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
         child: Row(
@@ -1293,10 +1312,10 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                           dev.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w600,
-                            color: UuColors.ink,
+                            color: p.ink,
                           ),
                         ),
                       ),
@@ -1306,16 +1325,16 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 6, vertical: 2),
                           decoration: BoxDecoration(
-                            color: UuColors.page,
+                            color: p.page,
                             borderRadius: BorderRadius.circular(5),
-                            border: Border.all(color: UuColors.border),
+                            border: Border.all(color: p.border),
                           ),
-                          child: const Text(
+                          child: Text(
                             '账号同步',
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w500,
-                              color: UuColors.secondary,
+                              color: p.secondary,
                             ),
                           ),
                         ),
@@ -1326,15 +1345,15 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 6, vertical: 2),
                           decoration: BoxDecoration(
-                            color: UuColors.successTint,
+                            color: p.successTint,
                             borderRadius: BorderRadius.circular(5),
                           ),
-                          child: const Text(
+                          child: Text(
                             '免密',
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w600,
-                              color: UuColors.success,
+                              color: p.success,
                             ),
                           ),
                         ),
@@ -1344,9 +1363,9 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                   const SizedBox(height: 3),
                   Text(
                     '设备 ID $displayId',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12,
-                      color: UuColors.secondary,
+                      color: p.secondary,
                     ),
                   ),
                 ],
@@ -1355,9 +1374,9 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
             const SizedBox(width: 12),
             UuStatusPill(
               text: dev.online ? '在线' : '离线',
-              color: dev.online ? UuColors.success : UuColors.secondary,
+              color: dev.online ? p.success : p.secondary,
               background:
-                  dev.online ? UuColors.successTint : UuColors.neutralTint,
+                  dev.online ? p.successTint : p.neutralTint,
             ),
             const SizedBox(width: 10),
             InkWell(
@@ -1367,15 +1386,15 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
-                  color: UuColors.tint,
+                  color: p.tint,
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: const Text(
+                child: Text(
                   '连接',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: UuColors.blue,
+                    color: p.blue,
                   ),
                 ),
               ),
@@ -1384,15 +1403,15 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
               const SizedBox(width: 6),
               IconButton(
                 tooltip: '重命名',
-                icon: const Icon(Icons.edit_outlined,
-                    size: 16, color: UuColors.secondary),
+                icon: Icon(Icons.edit_outlined,
+                    size: 16, color: p.secondary),
                 onPressed: () =>
                     showUuRenameDeviceDialog(context, dev.id, dev.name),
               ),
               IconButton(
                 tooltip: '从账号移除',
-                icon: const Icon(Icons.delete_outline_rounded,
-                    size: 16, color: UuColors.secondary),
+                icon: Icon(Icons.delete_outline_rounded,
+                    size: 16, color: p.secondary),
                 onPressed: () async {
                   final err =
                       await gFFI.accountSyncModel.deleteDevice(dev.id);
@@ -1424,13 +1443,14 @@ class _FilterChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     return InkWell(
       borderRadius: BorderRadius.circular(8),
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
-          color: active ? UuColors.tint : Colors.transparent,
+          color: active ? p.tint : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
         ),
         child: Text(
@@ -1438,7 +1458,7 @@ class _FilterChip extends StatelessWidget {
           style: TextStyle(
             fontSize: 12,
             fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-            color: active ? UuColors.blue : UuColors.secondary,
+            color: active ? p.blue : p.secondary,
           ),
         ),
       ),

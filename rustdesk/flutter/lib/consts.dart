@@ -750,3 +750,5 @@ extension WindowsTargetExt on int {
 }
 
 const kCheckSoftwareUpdateFinish = 'check_software_update_finish';
+
+const String kOptionCloseToTray = 'close-to-tray';

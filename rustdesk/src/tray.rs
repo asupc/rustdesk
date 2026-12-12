@@ -67,12 +67,22 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let hide_stop_service = crate::ui_interface::get_builtin_option(
         keys::OPTION_HIDE_STOP_SERVICE,
     ) == "Y";
-    // The tray icon is only shown when the service is running, so we don't need to check
-    // the `stop-service` option here.
-    let quit_i = if !hide_stop_service {
-        Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
+    #[cfg(windows)]
+    let is_service_mode = crate::platform::is_self_service_running()
+        && crate::platform::is_cur_exe_the_installed();
+    #[cfg(target_os = "linux")]
+    let is_service_mode = crate::check_process("--server", false);
+    #[cfg(target_os = "macos")]
+    let is_service_mode = crate::platform::is_installed_daemon(false);
+
+    let quit_i = if is_service_mode {
+        if !hide_stop_service {
+            Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
+        } else {
+            None
+        }
     } else {
-        None
+        Some(MenuItem::new(translate("Quit".to_owned()), true, None))
     };
     let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
     if let Some(quit_i) = &quit_i {
@@ -205,17 +215,38 @@ fn make_tray() -> hbb_common::ResultType<()> {
                         .unwrap()
                         .as_mut()
                         .map(|t| t.set_visible(false));
-                    if !crate::platform::uninstall_service(false, false) {
+                    if is_service_mode {
+                        if !crate::platform::uninstall_service(false, false) {
+                            *control_flow = ControlFlow::Exit;
+                        }
+                        // Still alive, so stopping the service failed or was cancelled
+                        // in the UAC prompt. Show the icon again.
+                        #[cfg(windows)]
+                        let _ = _tray_icon
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .map(|t| t.set_visible(true));
+                    } else {
+                        #[cfg(windows)]
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) {
+                                use std::os::windows::process::CommandExt;
+                                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                                let _ = std::process::Command::new("taskkill")
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .args([
+                                        "/F",
+                                        "/IM",
+                                        exe_name,
+                                        "/FI",
+                                        &format!("PID ne {}", std::process::id()),
+                                    ])
+                                    .status();
+                            }
+                        }
                         *control_flow = ControlFlow::Exit;
                     }
-                    // Still alive, so stopping the service failed or was cancelled
-                    // in the UAC prompt. Show the icon again.
-                    #[cfg(windows)]
-                    let _ = _tray_icon
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map(|t| t.set_visible(true));
                 } else if event.id == open_i.id() {
                     open_func();
                 }

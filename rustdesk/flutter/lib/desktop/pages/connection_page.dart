@@ -310,10 +310,10 @@ class _ConnectionPageState extends State<ConnectionPage>
       children: [
         const Expanded(child: UuDesktopDevicePane()),
         if (!isOutgoingOnly)
-          const Divider(height: 1, thickness: 1, color: UuColors.border),
+          Divider(height: 1, thickness: 1, color: UuPalette.of(context).border),
         if (!isOutgoingOnly)
           Container(
-            color: UuColors.card,
+            color: UuPalette.of(context).card,
             child: const OnlineStatusWidget(),
           ),
       ],

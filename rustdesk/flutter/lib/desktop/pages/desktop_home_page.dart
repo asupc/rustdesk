@@ -67,7 +67,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       children: [
         isIncomingOnly ? buildLeftPane(context) : const UuDesktopLeftRail(),
         if (!isIncomingOnly)
-          const VerticalDivider(width: 1, thickness: 1, color: UuColors.border),
+          VerticalDivider(width: 1, thickness: 1, color: UuPalette.of(context).border),
         if (!isIncomingOnly) Expanded(child: buildRightPane(context)),
       ],
     ));

@@ -1,7 +1,114 @@
 import 'package:flutter/material.dart';
 
-/// 同步安卓端 uuRustDesk 视觉规范的设计常量与通用组件。
+/// 同步安卓端 uuRustDesk 视觉规范的浅色 / 深色双主题调色板。
+class UuPalette {
+  final bool isDark;
+  final Color page;
+  final Color card;
+  final Color cardHover;
+  final Color ink;
+  final Color secondary;
+  final Color hint;
+  final Color border;
+  final Color blue;
+  final Color blueHover;
+  final Color tint;
+  final Color brand;
+  final Color brandSoft;
+  final Color fieldFill;
+  final Color dialogDivider;
+  final Color success;
+  final Color successTint;
+  final Color warning;
+  final Color warningTint;
+  final Color error;
+  final Color errorTint;
+  final Color neutralTint;
+
+  const UuPalette({
+    required this.isDark,
+    required this.page,
+    required this.card,
+    required this.cardHover,
+    required this.ink,
+    required this.secondary,
+    required this.hint,
+    required this.border,
+    required this.blue,
+    required this.blueHover,
+    required this.tint,
+    required this.brand,
+    required this.brandSoft,
+    required this.fieldFill,
+    required this.dialogDivider,
+    required this.success,
+    required this.successTint,
+    required this.warning,
+    required this.warningTint,
+    required this.error,
+    required this.errorTint,
+    required this.neutralTint,
+  });
+
+  static const UuPalette light = UuPalette(
+    isDark: false,
+    page: Color(0xFFF5F7FA),
+    card: Color(0xFFFFFFFF),
+    cardHover: Color(0xFFF8FAFD),
+    ink: Color(0xFF192333),
+    secondary: Color(0xFF566379),
+    hint: Color(0xFF6D687D),
+    border: Color(0xFFE5EAF1),
+    blue: Color(0xFF275BD6),
+    blueHover: Color(0xFF1E4BB8),
+    tint: Color(0xFFE8F2FF),
+    brand: Color(0xFF5149EB),
+    brandSoft: Color(0xFFF7F5FF),
+    fieldFill: Color(0xFFF5F4F9),
+    dialogDivider: Color(0xFFE7E4EF),
+    success: Color(0xFF13764A),
+    successTint: Color(0xFFE5F4EC),
+    warning: Color(0xFF855415),
+    warningTint: Color(0xFFFFF1D9),
+    error: Color(0xFFAA302C),
+    errorTint: Color(0xFFFCEBE9),
+    neutralTint: Color(0xFFE9EDF3),
+  );
+
+  static const UuPalette dark = UuPalette(
+    isDark: true,
+    page: Color(0xFF14171F),
+    card: Color(0xFF1C202B),
+    cardHover: Color(0xFF242A38),
+    ink: Color(0xFFF1F5F9),
+    secondary: Color(0xFF94A3B8),
+    hint: Color(0xFF64748B),
+    border: Color(0xFF2B3242),
+    blue: Color(0xFF5B8DFF),
+    blueHover: Color(0xFF76A0FF),
+    tint: Color(0xFF1F2D4A),
+    brand: Color(0xFF7C74FF),
+    brandSoft: Color(0xFF25243D),
+    fieldFill: Color(0xFF252A37),
+    dialogDivider: Color(0xFF2E3546),
+    success: Color(0xFF34D399),
+    successTint: Color(0xFF163229),
+    warning: Color(0xFFFBBF24),
+    warningTint: Color(0xFF362A14),
+    error: Color(0xFFF87171),
+    errorTint: Color(0xFF3B1F22),
+    neutralTint: Color(0xFF262C3B),
+  );
+
+  static UuPalette of(BuildContext context) {
+    return Theme.of(context).brightness == Brightness.dark ? dark : light;
+  }
+}
+
+/// 保留静态常量用于兼容，同时提供 UuColors.of(context) 自动适配深色 / 浅色主题。
 class UuColors {
+  static UuPalette of(BuildContext context) => UuPalette.of(context);
+
   static const Color page = Color(0xFFF5F7FA);
   static const Color card = Color(0xFFFFFFFF);
   static const Color ink = Color(0xFF192333);
@@ -120,57 +227,61 @@ class UuDeviceIconTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     return Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
-        color: UuColors.tint,
+        color: p.tint,
         borderRadius: BorderRadius.circular(12),
       ),
       child: Icon(
         _iconForPlatform(),
         size: size * 0.48,
-        color: UuColors.blue,
+        color: p.blue,
       ),
     );
   }
 }
 
 InputDecoration uuDialogInputDecoration({
+  BuildContext? context,
   required String hint,
   String? errorText,
 }) {
+  final p = context != null ? UuPalette.of(context) : UuPalette.light;
   return InputDecoration(
     hintText: hint,
-    hintStyle: const TextStyle(color: UuColors.hint, fontSize: 14),
+    hintStyle: TextStyle(color: p.hint, fontSize: 14),
     errorText: errorText,
+    errorStyle: TextStyle(color: p.error, fontSize: 12),
     filled: true,
-    fillColor: UuColors.fieldFill,
+    fillColor: p.fieldFill,
     contentPadding: const EdgeInsets.symmetric(horizontal: 13, vertical: 12),
     border: OutlineInputBorder(
       borderRadius: BorderRadius.circular(12),
-      borderSide: BorderSide.none,
+      borderSide: BorderSide(color: p.border, width: 1),
     ),
     enabledBorder: OutlineInputBorder(
       borderRadius: BorderRadius.circular(12),
-      borderSide: BorderSide.none,
+      borderSide: BorderSide(color: p.border, width: 1),
     ),
     focusedBorder: OutlineInputBorder(
       borderRadius: BorderRadius.circular(12),
-      borderSide: const BorderSide(color: UuColors.brand, width: 2),
+      borderSide: BorderSide(color: p.brand, width: 2),
     ),
     errorBorder: OutlineInputBorder(
       borderRadius: BorderRadius.circular(12),
-      borderSide: const BorderSide(color: UuColors.error, width: 1.5),
+      borderSide: BorderSide(color: p.error, width: 1.5),
     ),
     focusedErrorBorder: OutlineInputBorder(
       borderRadius: BorderRadius.circular(12),
-      borderSide: const BorderSide(color: UuColors.error, width: 2),
+      borderSide: BorderSide(color: p.error, width: 2),
     ),
   );
 }
 
-/// 同步安卓端 ConnectionDialog 的圆角 24px 弹窗框架（底部双栏分割按钮）。
+/// 同步安卓端 ConnectionDialog 的圆角 24px 弹窗框架（底部双栏分割按钮），完整适配深浅色主题。
 class UuDialogFrame extends StatelessWidget {
   final String title;
   final String? subtitle;
@@ -195,9 +306,13 @@ class UuDialogFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = UuPalette.of(context);
     return Dialog(
-      backgroundColor: UuColors.card,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      backgroundColor: p.card,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(color: p.border, width: 1),
+      ),
       insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
@@ -214,10 +329,10 @@ class UuDialogFrame extends StatelessWidget {
                   Text(
                     title,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 19,
                       fontWeight: FontWeight.w700,
-                      color: Color(0xFF211E2E),
+                      color: p.ink,
                     ),
                   ),
                   if (subtitle != null && subtitle!.isNotEmpty) ...[
@@ -225,9 +340,9 @@ class UuDialogFrame extends StatelessWidget {
                     Text(
                       subtitle!,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 13,
-                        color: Color(0xFF585468),
+                        color: p.secondary,
                         height: 1.4,
                       ),
                     ),
@@ -237,7 +352,7 @@ class UuDialogFrame extends StatelessWidget {
                 ],
               ),
             ),
-            const Divider(height: 1, thickness: 1, color: UuColors.dialogDivider),
+            Divider(height: 1, thickness: 1, color: p.dialogDivider),
             SizedBox(
               height: 50,
               child: Row(
@@ -251,19 +366,19 @@ class UuDialogFrame extends StatelessWidget {
                       child: Center(
                         child: Text(
                           cancelLabel,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w500,
-                            color: Color(0xFF585468),
+                            color: p.secondary,
                           ),
                         ),
                       ),
                     ),
                   ),
-                  const VerticalDivider(
+                  VerticalDivider(
                     width: 1,
                     thickness: 1,
-                    color: UuColors.dialogDivider,
+                    color: p.dialogDivider,
                   ),
                   Expanded(
                     child: InkWell(
@@ -273,20 +388,20 @@ class UuDialogFrame extends StatelessWidget {
                       onTap: busy ? null : onConfirm,
                       child: Center(
                         child: busy
-                            ? const SizedBox(
+                            ? SizedBox(
                                 width: 18,
                                 height: 18,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
-                                  color: UuColors.brand,
+                                  color: p.brand,
                                 ),
                               )
                             : Text(
                                 confirmLabel,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 15,
                                   fontWeight: FontWeight.w700,
-                                  color: UuColors.brand,
+                                  color: p.brand,
                                 ),
                               ),
                       ),

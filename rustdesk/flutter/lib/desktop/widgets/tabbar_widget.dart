@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 import 'dart:ui' as ui;
 
@@ -442,7 +443,17 @@ class _DesktopTabState extends State<DesktopTab>
 
   @override
   void onWindowClose() async {
-    mainWindowClose() async => await windowManager.hide();
+    mainWindowClose() async {
+      final closeToTray =
+          isWeb || bind.mainGetLocalOption(key: kOptionCloseToTray) != 'N';
+      if (closeToTray) {
+        await windowManager.hide();
+      } else {
+        await windowManager.setPreventClose(false);
+        await windowManager.destroy();
+        exit(0);
+      }
+    }
     notMainWindowClose(WindowController windowController) async {
       if (controller.length != 0) {
         debugPrint("close not empty multiwindow from taskbar");
