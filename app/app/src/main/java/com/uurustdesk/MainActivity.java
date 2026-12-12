@@ -863,20 +863,39 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         Runnable submit = () -> {
             String name = input.getText().toString().trim();
-            String key = PEER_NAME_PREFERENCE_PREFIX + id;
-            SharedPreferences.Editor edit = preferences.edit();
-            if (name.isEmpty()) {
-                edit.remove(key);
-            } else {
-                edit.putString(key, name);
+            if (!isAccountLoggedIn()) {
+                savePeerName(id, name);
+                dialog.dismiss();
+                return;
             }
-            edit.apply();
-            dialog.dismiss();
-            if (syncedNames.containsKey(id)) {
-                syncedNames.put(id, name);
+            String baseUrl = resolveApiBaseUrl();
+            if (baseUrl == null) {
+                dialog.showError(input, "请先配置自建服务地址");
+                return;
             }
-            refreshHomeDeviceList();
-            syncRenameToAccount(id, name);
+            String token = accountToken;
+            dialog.setActionEnabled(false);
+            accountTasks.submit(() -> {
+                AccountSyncClient.SimpleResult result =
+                        AccountSyncClient.renameDevice(baseUrl, token, id, name);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    dialog.setActionEnabled(true);
+                    if (result.unauthorized()) {
+                        clearLocalAccountState();
+                        dialog.showError(input, "登录已过期，请重新登录");
+                        return;
+                    }
+                    if (!result.ok()) {
+                        dialog.showError(input, result.error());
+                        return;
+                    }
+                    if (!token.equals(accountToken)) return;
+                    savePeerName(id, name);
+                    dialog.dismiss();
+                    refreshAccountDevices(false);
+                });
+            });
         };
         setSubmitAction(input, EditorInfo.IME_ACTION_DONE, submit);
         input.requestFocus();
@@ -1072,7 +1091,17 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         syncConnectedDeviceToAccount(id, readPeerName(id), peerPlatform);
     }
 
+    private void savePeerName(String id, String name) {
+        preferences.edit().putString(PEER_NAME_PREFERENCE_PREFIX + id, name).apply();
+        if (syncedOrder.contains(id)) syncedNames.put(id, name);
+        refreshHomeDeviceList();
+    }
+
     private String readPeerName(String id) {
+        if (isAccountLoggedIn() && syncedOrder.contains(id)) {
+            String remote = syncedNames.get(id);
+            return remote == null ? "" : remote;
+        }
         String local = preferences.getString(PEER_NAME_PREFERENCE_PREFIX + id, "");
         if (!local.isEmpty()) return local;
         String remote = syncedNames.get(id);
@@ -1259,14 +1288,6 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 });
             }
         });
-    }
-
-    private void syncRenameToAccount(String id, String name) {
-        if (!isAccountLoggedIn()) return;
-        String baseUrl = resolveApiBaseUrl();
-        if (baseUrl == null) return;
-        String token = accountToken;
-        accountTasks.submit(() -> AccountSyncClient.renameDevice(baseUrl, token, id, name));
     }
 
     private void syncAccountKeymaps(boolean pushMergedBack) {
