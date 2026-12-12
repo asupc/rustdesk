@@ -1,30 +1,46 @@
-# Repository Guidelines
+# CLAUDE.md
 
-## Project Structure & Module Organization
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-- `app/` contains the standalone Android client. Java UI and session code lives in `app/app/src/main/java/com/uurustdesk/`; resources and keyboard plans live under `res/` and `assets/` beside it.
-- `app/native/` contains Rust JNI overlays and protocol/platform patches; `app/scripts/` contains the native build script.
-- `server/src/` implements rendezvous (`hbbs`), relay (`hbbr`), and CLI utilities. Integration tests live in `server/tests/`; shared code belongs in `server/libs/hbb_common/`.
-- `server/ui/` contains a separate UI project. Deployment files live in `server/docker/`, `server/kubernetes/`, and `server/systemd/`.
-- Read `server/AGENTS.md` before editing server files.
+## 先确定改动落在哪一端
 
-## Build, Test, and Development Commands
+根目录不是统一的构建工作区。遵循根目录 `AGENTS.md`；改动 `server/` 或 `rustdesk/` 前先读对应目录的 `AGENTS.md`。下列命令均从标注的目录执行。
 
-Run commands from the indicated component directory:
+- **独立 Android 客户端 `app/`** 使用 Java View/Canvas，不走 Flutter。`app/app/src/main/java/com/uurustdesk/NativeSession.java` 通过 JNI 把连接、认证和输入交给 `app/native/overlay/src/uu_android.rs` 实现的 `InvokeUiSession`，解码画面反向传回视图。修改桥接时同时核对 `app/native/rustdesk-jni.patch`。
+- **完整客户端 `rustdesk/`** 的现代 UI 在 `flutter/`，桌面和移动端共享 `flutter/lib/models/`；`src/ui/` 是旧 Sciter UI。`src/client.rs` 和 `src/client/io_loop.rs` 处理主控会话，`src/rendezvous_mediator.rs` 与 ID 服务通信。这里的 `src/server/` 是被控设备上的音视频等服务，不是独立部署的服务端。客户端专用共享逻辑放 `libs/base`，不要为此修改跨端的 `hbb_common`。
+- **独立服务端 `server/`** 的 `hbbs` 负责设备注册、发现和打洞协调，`hbbr` 负责中继。`src/rendezvous_server.rs` 还会启动 `src/account_api.rs` 的 HTTP 服务。账号登录、设备同步和同账号票据走这条 API（客户端默认端口 `21114`），不是中继协议。改接口时对照 Android 的 `AccountSyncClient.java` 和 `rustdesk/flutter/lib/models/account_sync_model.dart`；Android 键位同步也走该 API。
 
-- In `app/`, run `./gradlew assembleDebug` (Windows: `.\gradlew.bat assembleDebug`) to package the debug APK. Use Android Studio to run it on a device.
-- For a functional native client, first run `RUSTDESK_SOURCE=/path/to/rustdesk ANDROID_NDK_HOME=/path/to/ndk ./scripts/build-rustdesk-core.sh` from `app/` on Linux x86_64. Follow `app/README.md`: JDK 17, SDK 36, NDK r28c, and the pinned upstream source are required.
-- In `server/`, run `cargo build --release` to build server binaries, and `cargo test` to run Rust tests. Populate `libs/hbb_common` before building; it is empty in this snapshot.
-- Run `cargo run --bin hbbs` and `cargo run --bin hbbr` in separate terminals for local server development.
+## 构建与验证
 
-## Coding Style & Naming Conventions
+**依赖前置条件**：`server/Cargo.toml` 和 `rustdesk/Cargo.toml` 各自通过相对路径引用 `libs/hbb_common`。当前快照两处均为空，先确认对应目录有匹配版本的 `Cargo.toml` 和源码，否则 Cargo 无法加载依赖。独立 Android 原生构建另有 Git 历史要求。
 
-Match surrounding code: four-space indentation, Java `PascalCase` classes and `camelCase` methods, Rust `snake_case` functions/modules and `PascalCase` types. Use descriptive Android resource names such as `uu_toolbar_keyboard.xml`. Follow rustfmt conventions while keeping formatting changes scoped. Server instructions prohibit unrelated formatting and restrict `unwrap()`/`expect()` in production code.
+### `app/`
 
-## Testing Guidelines
+Windows 用 `.\gradlew.bat assembleDebug` 打包、`.\gradlew.bat lintDebug` 检查；Linux 用 `./gradlew`。产物是相对该目录的 `app/build/outputs/apk/debug/app-debug.apk`。**打包成功不代表能连接**：Gradle 不负责构建原生核心。
 
-Rust uses built-in `#[test]` tests; name tests after observable behavior. Run `cargo test --test protobuf_recursion` for the protocol recursion regression. No coverage threshold or Android automated test suite is configured here. For Android changes, build the APK and record device checks for connection, input, orientation, and affected controls.
+完整构建在 Linux x86_64 上使用 JDK 17、SDK 36、NDK r28c 和 `README.md` 列出的原生工具链：
 
-## Commit & Pull Request Guidelines
+```bash
+RUSTDESK_SOURCE=/path/to/rustdesk ANDROID_NDK_HOME=/path/to/android-ndk-r28c ./scripts/build-rustdesk-core.sh
+./gradlew assembleDebug
+```
 
-Git metadata is absent, so historical commit conventions cannot be verified. Use concise imperative subjects, optionally scoped, such as `app: Fix keyboard focus`. PRs should explain behavior changes, link relevant issues, list validation and environment details, and include screenshots for UI changes. Keep credentials, private server keys, and generated build artifacts out of commits.
+脚本用 `git archive` 导出 RustDesk 1.5.3 的固定提交 `95cca3f661f635b3cc85c04935fe8d96d8f432ef` 及该提交记录的 `libs/hbb_common` 子模块，再在 `.native-build/rustdesk` 叠加补丁和 JNI 源码，生成 arm64-v8a 库。`RUSTDESK_SOURCE` 必须能解析这些 Git 对象；修改相邻 `rustdesk/` 工作树不会自动进入 APK。不要直接改构建副本。用 Android Studio 在设备上验证连接、输入、横竖屏和受影响的控件。
+
+### `server/`
+
+```bash
+cargo build --release
+cargo clippy --all-targets
+cargo test
+cargo test --test protobuf_recursion
+cargo test --test protobuf_recursion deeply_nested_unknown_groups_are_rejected_without_aborting -- --exact
+```
+
+本地联调在两个终端分别运行 `cargo run --bin hbbs` 和 `cargo run --bin hbbr`。生产代码不新增 `unwrap()` / `expect()`，测试和锁中毒处理的例外见 `AGENTS.md`；不要运行全仓格式化。
+
+### `rustdesk/` 与 `rustdesk/flutter/`
+
+- 在 `rustdesk/` 按 `README.md` 配置 vcpkg、平台依赖和 Sciter 动态库后，用 `cargo run` 启动旧 UI；这不是验证 Flutter 桌面改动的入口。
+- 在 `rustdesk/flutter/` 用 `flutter pub get` 安装依赖，`flutter analyze` 静态检查，`flutter test` 跑测试，`flutter test test/account_password_login_test.dart` 单跑账号测试文件。Dart 测试放在 `test/*_test.dart`。
+- 新增 `src/flutter_ffi.rs` 接口时手写对应 Dart 包装，**不要运行 `flutter_rust_bridge_codegen`**。Web 桥接直接改 `flutter/lib/web/bridge.dart`；原生桥接文件由 CI 生成且被 Git 忽略，本地改动不会随提交保留。Flutter Android 的 JNI 声明放在 `ffi.FFI`，Rust 导出用 `Java_ffi_FFI_*`，不要套用独立 `app/` 的 JNI 包名。
