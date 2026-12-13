@@ -118,14 +118,23 @@ def run(args, rv, msg):
         if identity.id != args.target_id:
             raise AssertionError("Server returned a different peer identity")
         report("peer_discovery", peer_identity_verified=True)
-    relay_uuid = str(uuid.uuid4())
-    with socket.create_connection((host, 21116), timeout=12) as stream:
-        send(stream, rv.RendezvousMessage(request_relay=rv.RequestRelay(
-            id=args.target_id, uuid=relay_uuid, relay_server=host, secure=True)).SerializeToString())
-        reply = rv.RendezvousMessage.FromString(receive(stream))
-        if reply.WhichOneof("union") != "relay_response" or reply.relay_response.refuse_reason:
-            raise RuntimeError("hbbs did not accept relay request")
-        report("rendezvous_relay", accepted=True, peer_identity_verified=True)
+    # A forced-relay punch may already reserve a relay session on the peer.
+    # Join that session instead of asking the peer to open a second one.
+    if kind == "relay_response" and initial.relay_response.uuid:
+        if initial.relay_response.refuse_reason:
+            raise RuntimeError("Peer refused relay request")
+        relay_uuid = str(uuid.UUID(initial.relay_response.uuid))
+        report("rendezvous_relay", accepted=True, peer_identity_verified=True,
+               reused_initial_response=True)
+    else:
+        relay_uuid = str(uuid.uuid4())
+        with socket.create_connection((host, 21116), timeout=12) as stream:
+            send(stream, rv.RendezvousMessage(request_relay=rv.RequestRelay(
+                id=args.target_id, uuid=relay_uuid, relay_server=host, secure=True)).SerializeToString())
+            reply = rv.RendezvousMessage.FromString(receive(stream))
+            if reply.WhichOneof("union") != "relay_response" or reply.relay_response.refuse_reason:
+                raise RuntimeError("hbbs did not accept relay request")
+            report("rendezvous_relay", accepted=True, peer_identity_verified=True)
 
     with socket.create_connection((host, 21117), timeout=12) as stream:
         send(stream, rv.RendezvousMessage(request_relay=rv.RequestRelay(
