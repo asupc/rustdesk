@@ -1,0 +1,23 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -4870,6 +4870,20 @@
+     trust: &mut crate::trusted_devices::client::Session,
+     peer: &mut Stream,
+ ) -> ResultType<()> {
++    // Account tickets are signed credentials, not device passwords. Send the ticket
++    // through the encrypted login stream without hashing or storing it locally.
++    if password.starts_with("__uu_same_account__:") {
++        lc.write().unwrap().remember = false;
++        return send_login(
++            lc.clone(),
++            os_username,
++            os_password,
++            password.into_bytes(),
++            trust,
++            peer,
++        )
++        .await;
++    }
+     let mut hash_password = if password.is_empty() {
+         let mut password2 = lc.read().unwrap().password.clone();
+         if password2.is_empty() {

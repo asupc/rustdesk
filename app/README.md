@@ -69,6 +69,8 @@ Copy-Item "$project\native\windows\src\server\key_mapping.rs" .\src\server\key_m
 
 手柄方案还需在 Windows 被控端安装 ViGEmBus，将同架构的 `ViGEmClient.dll` 放在 RustDesk 可执行文件旁。ViGEmClient 源码通过 CMake 的 `-DViGEmClient_DLL=ON -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON` 生成 DLL。安卓构建脚本会自动应用主控端协议补丁。
 
+同账号免密连接要求被控端启用该选项并登录同一账号。Android 构建脚本会自动应用 `native/rustdesk-account-ticket.patch`，让签名票据直接进入登录消息，避免按设备密码哈希或记住票据。修改此补丁后必须重新执行原生核心构建，再打包 APK；仅运行 Gradle 会继续使用已有原生库。
+
 ## 源码位置
 
 RustDesk 基线为 `95cca3f661f635b3cc85c04935fe8d96d8f432ef`（`1.5.3`），`libs/hbb_common` 使用该提交记录的子模块版本。下列路径相对于 RustDesk 源码根目录。

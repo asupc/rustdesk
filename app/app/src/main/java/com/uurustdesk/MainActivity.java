@@ -194,6 +194,10 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         } else {
             server = new ServerConfig(address, key);
             checkServer();
+            if (isAccountLoggedIn()) {
+                refreshAccountDevices(false);
+                syncAccountKeymaps(false);
+            }
         }
     }
 
@@ -730,7 +734,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         String type = event.optString("type");
         switch (type) {
             case "input-password" -> handlePasswordRequired();
-            case "re-input-password" -> promptSecret("密码错误，请重新输入", false);
+            case "re-input-password" -> handlePasswordRequired(true);
             case "input-2fa" -> promptSecret("输入两步验证码", true);
             case "wait-remote-accept", "wait-remote-accept-nook" -> {
                 dismissDialog();
@@ -762,23 +766,29 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     private void handlePasswordRequired() {
+        handlePasswordRequired(false);
+    }
+
+    private void handlePasswordRequired(boolean rejected) {
         String targetId = HomeView.normalizePeerId(peerId == null ? "" : peerId);
-        if (isAccountLoggedIn() && !triedSameAccountTicket && passwordlessPeerIds.contains(targetId)) {
+        if (isAccountLoggedIn() && !triedSameAccountTicket) {
             String baseUrl = resolveApiBaseUrl();
             String token = accountToken;
             if (baseUrl != null && !token.isEmpty()) {
                 triedSameAccountTicket = true;
+                NativeSession owner = connection;
                 if (remote != null) remote.setStatus("正在使用同账号免密认证");
                 accountTasks.submit(() -> {
                     AccountSyncClient.TicketResult res = AccountSyncClient.requestSameAccountTicket(
                             baseUrl, token, targetId, "");
                     runOnUiThread(() -> {
-                        if (isFinishing() || isDestroyed() || connection == null) return;
+                        if (isFinishing() || isDestroyed() || connection == null || connection != owner) return;
                         String currentTarget = HomeView.normalizePeerId(peerId == null ? "" : peerId);
                         if (!targetId.equals(currentTarget)) return;
                         if (res.ok() && !res.ticket().isEmpty()) {
                             connection.authenticate(0, "", "", SAME_ACCOUNT_TICKET_PREFIX + res.ticket());
                         } else {
+                            if (passwordlessPeerIds.contains(targetId)) toast(res.error());
                             promptSecret("输入远程设备密码", false);
                         }
                     });
@@ -786,7 +796,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 return;
             }
         }
-        promptSecret("输入远程设备密码", false);
+        promptSecret(rejected ? "密码错误，请重新输入" : "输入远程设备密码", false);
     }
 
     private void promptSecret(String title, boolean twoFactor) {
@@ -1216,6 +1226,22 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         showHomeDialog(dialog, submit);
     }
 
+    @Override public void refreshDevices() {
+        if (connection != null || accountSyncing) return;
+        if (server == null) {
+            refreshHomeDeviceList();
+            showServerSettings();
+            return;
+        }
+        checkServer();
+        if (isAccountLoggedIn()) {
+            refreshAccountDevices(true);
+            syncAccountKeymaps(false);
+        } else {
+            refreshHomeDeviceList();
+        }
+    }
+
     private void refreshAccountDevices(boolean showToastOnResult) {
         if (!isAccountLoggedIn()) return;
         String baseUrl = resolveApiBaseUrl();
@@ -1249,7 +1275,6 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private void applySyncedDevices(List<AccountSyncClient.SyncedDevice> devices) {
         syncedOrder.clear();
         syncedNames.clear();
-        passwordlessPeerIds.clear();
         passwordlessPeerIds.clear();
         Map<String, NativeSession.PeerStatus> serverStatuses = new HashMap<>();
         for (AccountSyncClient.SyncedDevice dev : devices) {
@@ -1301,12 +1326,17 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 runOnUiThread(this::clearLocalAccountState);
                 return;
             }
-            if (!res.ok()) return;
+            if (!res.ok()) {
+                runOnUiThread(() -> toast(res.error()));
+                return;
+            }
             KeyMappingPlan.Store.mergeRemoteKeymaps(MainActivity.this, res.plans(), res.selections());
             if (pushMergedBack) {
                 String plansJson = KeyMappingPlan.Store.exportLocalPlansJson(MainActivity.this);
                 String selectionsJson = KeyMappingPlan.Store.exportLocalSelectionsJson(MainActivity.this);
-                AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson);
+                AccountSyncClient.KeymapSyncResult uploaded =
+                        AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson);
+                if (!uploaded.ok()) runOnUiThread(() -> toast(uploaded.error()));
             }
         });
     }
@@ -1318,7 +1348,11 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         String token = accountToken;
         String plansJson = KeyMappingPlan.Store.exportLocalPlansJson(this);
         String selectionsJson = KeyMappingPlan.Store.exportLocalSelectionsJson(this);
-        accountTasks.submit(() -> AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson));
+        accountTasks.submit(() -> {
+            AccountSyncClient.KeymapSyncResult result =
+                    AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson);
+            if (!result.ok()) runOnUiThread(() -> toast(result.error()));
+        });
     }
 
     @Override public void removeSyncedDevice(String peerId) {

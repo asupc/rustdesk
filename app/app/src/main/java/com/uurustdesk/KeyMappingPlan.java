@@ -471,7 +471,7 @@ final class KeyMappingPlan {
                 for (int i = 0; i < local.length(); i++) {
                     JSONObject item = local.optJSONObject(i);
                     if (item == null) continue;
-                    String id = item.optString("id", "").trim();
+                    String id = item.optString("local_id", "").trim();
                     if (!id.isEmpty()) byId.put(id, item);
                 }
             } catch (JSONException ignored) {}

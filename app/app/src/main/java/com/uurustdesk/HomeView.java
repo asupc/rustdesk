@@ -12,6 +12,8 @@ import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
@@ -38,6 +40,7 @@ public final class HomeView extends LinearLayout {
         void showServerSettings();
         void showAccountDialog();
         void removeSyncedDevice(String peerId);
+        void refreshDevices();
     }
 
     private static final int PAGE = 0xFFF5F7FA;
@@ -70,6 +73,8 @@ public final class HomeView extends LinearLayout {
     private final TextView accountLabel;
     private final TextView accountActionBadge;
     private final TextView listHeading;
+    private final TextView refreshHint;
+    private boolean refreshing;
     private final Set<String> syncedPeerIds = new LinkedHashSet<>();
     private final Set<String> passwordlessPeerIds = new LinkedHashSet<>();
 
@@ -151,7 +156,7 @@ public final class HomeView extends LinearLayout {
         connectionNotice.addView(connectionRetry, retryParams);
         addBlock(header, connectionNotice, 4);
 
-        ScrollView scroll = new ScrollView(context);
+        ScrollView scroll = new RefreshScrollView(context);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
@@ -159,6 +164,12 @@ public final class HomeView extends LinearLayout {
         content.setPadding(dp(18), dp(16), dp(18), dp(20));
         scroll.addView(content, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        refreshHint = label("下拉刷新", 12, SECONDARY);
+        refreshHint.setGravity(Gravity.CENTER);
+        refreshHint.setPadding(0, dp(8), 0, dp(8));
+        refreshHint.setVisibility(GONE);
+        refreshHint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        addBlock(content, refreshHint, 0);
         listHeading = heading("最近连接", 15);
         addBlock(content, listHeading, 0);
         deviceList = column();
@@ -166,6 +177,63 @@ public final class HomeView extends LinearLayout {
         deviceList.setClipToOutline(true);
         addBlock(content, deviceList, 10);
         requestFocus();
+    }
+
+    private final class RefreshScrollView extends ScrollView {
+        private final int touchSlop;
+        private float startX;
+        private float startY;
+        private boolean pulling;
+        private boolean pullEligible;
+
+        RefreshScrollView(Context context) {
+            super(context);
+            touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        }
+
+        @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                startX = event.getX();
+                startY = event.getY();
+                pulling = false;
+                pullEligible = !refreshing && !canScrollVertically(-1);
+            } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE && pullEligible && !refreshing
+                    && !canScrollVertically(-1)) {
+                float distance = event.getY() - startY;
+                if (distance > touchSlop && distance > Math.abs(event.getX() - startX)) {
+                    pulling = true;
+                    return true;
+                }
+            }
+            return super.onInterceptTouchEvent(event);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            if (!pulling && event.getActionMasked() == MotionEvent.ACTION_MOVE
+                    && pullEligible && !refreshing && !canScrollVertically(-1)) {
+                float distance = event.getY() - startY;
+                pulling = distance > touchSlop && distance > Math.abs(event.getX() - startX);
+            }
+            if (!pulling) return super.onTouchEvent(event);
+            float distance = event.getY() - startY;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    refreshHint.setText(distance >= dp(80) ? "松开刷新" : "下拉刷新");
+                    refreshHint.setVisibility(VISIBLE);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    pulling = false;
+                    refreshHint.setVisibility(GONE);
+                    if (distance >= dp(80)) actions.refreshDevices();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    pulling = false;
+                    refreshHint.setVisibility(GONE);
+                    return true;
+                default:
+                    return true;
+            }
+        }
     }
 
     void showConnectionFailure(String peerId, String message) {
@@ -181,6 +249,9 @@ public final class HomeView extends LinearLayout {
     }
 
     void setAccountState(String username, int syncedCount, boolean syncing) {
+        refreshing = syncing;
+        refreshHint.setText("正在刷新...");
+        refreshHint.setVisibility(syncing ? VISIBLE : GONE);
         boolean loggedIn = username != null && !username.trim().isEmpty();
         if (loggedIn) {
             accountLabel.setText("账号：" + username.trim());
