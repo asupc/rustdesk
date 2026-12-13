@@ -641,7 +641,7 @@ async fn handle_rename_device(
         Err(resp) => return resp,
     };
     let peer_id = normalize_peer_id(&peer_id);
-    if peer_id.is_empty() {
+    if peer_id.is_empty() || peer_id.len() > crate::peer::MAX_PEER_ID_LEN {
         return json_error(StatusCode::BAD_REQUEST, "无效的设备 ID");
     }
     let name = if !payload.device_name.trim().is_empty() {

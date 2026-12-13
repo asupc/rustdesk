@@ -457,6 +457,60 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use hbb_common::tokio;
+    #[tokio::test]
+    async fn account_device_remarks_survive_sync_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.sqlite3");
+        let url = path.to_str().unwrap();
+        let db = super::Database::new(url).await.unwrap();
+        db.upsert_account_device("account", "123456789", "host", "Windows", "host", "", Some(true))
+            .await.unwrap();
+        assert!(db.rename_account_device("account", "123456789", "Office PC").await.unwrap());
+        drop(db);
+        let db = super::Database::new(url).await.unwrap();
+        db.upsert_account_device("account", "123456789", "new-host", "Linux", "new-host", "user", None)
+            .await.unwrap();
+        let device = db.get_account_device("account", "123456789").await.unwrap().unwrap();
+        assert_eq!(device.device_name, "Office PC");
+        assert_eq!(device.hostname, "new-host");
+        assert_eq!(device.platform, "Linux");
+        assert!(device.allow_same_account_passwordless);
+        assert!(db.get_account_device("other-account", "123456789").await.unwrap().is_none());
+
+        db.rename_account_device("account", "123456789", "").await.unwrap();
+        db.upsert_account_device("account", "123456789", "host", "", "host", "", None)
+            .await.unwrap();
+        assert_eq!(db.get_account_device("account", "123456789").await.unwrap().unwrap().device_name, "");
+        assert!(db.rename_account_device("account", "987654321", "New device").await.unwrap());
+        assert_eq!(db.get_account_device("account", "987654321").await.unwrap().unwrap().device_name, "New device");
+    }
+
+    #[tokio::test]
+    async fn account_device_remarks_migrate_from_existing_database() {
+        use sqlx::{Connection, Executor};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite3");
+        std::fs::File::create(&path).unwrap();
+        let url = path.to_str().unwrap();
+        let mut connection = sqlx::SqliteConnection::connect(url).await.unwrap();
+        connection.execute("create table account_device (
+            account_id text not null, peer_id text not null, device_name text not null default '',
+            platform text not null default '', hostname text not null default '',
+            device_username text not null default '', updated_at datetime default current_timestamp,
+            primary key(account_id, peer_id));
+            insert into account_device(account_id, peer_id, device_name, hostname)
+            values('account', '123456789', 'Office PC', 'host'),
+                  ('account', '987654321', 'host', 'host');").await.unwrap();
+        connection.close().await.unwrap();
+        let db = super::Database::new(url).await.unwrap();
+        for id in ["123456789", "987654321"] {
+            db.upsert_account_device("account", id, "new-host", "", "new-host", "", None)
+                .await.unwrap();
+        }
+        assert_eq!(db.get_account_device("account", "123456789").await.unwrap().unwrap().device_name, "Office PC");
+        assert_eq!(db.get_account_device("account", "987654321").await.unwrap().unwrap().device_name, "new-host");
+    }
+
     #[test]
     fn test_insert() {
         insert();
