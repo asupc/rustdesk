@@ -81,6 +81,7 @@ def run(args, rv, msg):
         online = {peer: bool(states[i // 8] & (0x80 >> (i % 8))) for i, peer in enumerate(ids)}
         report("rendezvous_online", states=online)
 
+    remark_passed = None
     if args.check_remarks and not token:
         report("remark_survives_sync", skipped="Account is logged out")
     if args.check_remarks and token:
@@ -91,7 +92,8 @@ def run(args, rv, msg):
             result = api("POST", "/api/account/devices/sync", {
                 "id": test_id, "device_name": "relay-smoke-test", "hostname": "relay-smoke-test"})
             saved = next(d for d in result["devices"] if d["id"] == test_id)
-            report("remark_survives_sync", passed=saved["device_name"] == "smoke-remark")
+            remark_passed = saved["device_name"] == "smoke-remark"
+            report("remark_survives_sync", passed=remark_passed)
         finally:
             api("DELETE", "/api/account/devices/" + test_id)
             report("temporary_device_removed")
@@ -220,6 +222,8 @@ def run(args, rv, msg):
                     raise AssertionError("Video arrived before authentication")
                 report("video_frame", received=True, codec=message.video_frame.WhichOneof("union"),
                     bytes=message.video_frame.ByteSize())
+                if args.check_remarks and remark_passed is not True:
+                    raise RuntimeError("Remark verification failed or requires account login")
                 return
         raise TimeoutError("No video frame after authentication")
 
