@@ -143,25 +143,45 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
   final idCtrl = TextEditingController();
   final aliasCtrl = TextEditingController();
   String? errorText;
+  bool busy = false;
 
-  await showDialog<void>(
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<void>(
     context: context,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
     barrierDismissible: true,
     builder: (dialogContext) {
       return StatefulBuilder(
         builder: (ctx, setModalState) {
           final p = UuPalette.of(ctx);
-          void submit() {
+          Future<void> submit() async {
+            if (busy) return;
             final cleanId = normalizeUuPeerId(idCtrl.text);
             if (cleanId.isEmpty) {
               setModalState(() => errorText = '请输入目标设备的设备 ID');
               return;
             }
-            final alias = aliasCtrl.text.trim();
-            Navigator.of(dialogContext).pop();
-            if (gFFI.accountSyncModel.isLoggedIn) {
-              gFFI.accountSyncModel.syncPeer(cleanId, deviceName: alias);
+            if (cleanId == normalizeUuPeerId(gFFI.serverModel.serverId.text)) {
+              setModalState(() => errorText = '不能远程连接本机');
+              return;
             }
+            final alias = aliasCtrl.text.trim();
+            if (gFFI.accountSyncModel.isLoggedIn && alias.isNotEmpty) {
+              setModalState(() => busy = true);
+              final err = await gFFI.accountSyncModel.renameDevice(cleanId, alias);
+              if (!ctx.mounted) return;
+              if (err != null) {
+                setModalState(() {
+                  busy = false;
+                  errorText = err;
+                });
+                return;
+              }
+            } else if (gFFI.accountSyncModel.isLoggedIn) {
+              gFFI.accountSyncModel.syncPeer(cleanId);
+            }
+            if (!dialogContext.mounted) return;
+            Navigator.of(dialogContext).pop();
             gFFI.accountSyncModel.connectToDevice(context, cleanId);
           }
 
@@ -169,6 +189,7 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
             title: '连接新设备',
             subtitle: '输入目标设备 ID 即可连接；验证密码仅在本地输入校验，不上传服务端。',
             confirmLabel: '立即连接',
+            busy: busy,
             onCancel: () => Navigator.of(dialogContext).pop(),
             onConfirm: submit,
             content: Column(
@@ -219,6 +240,8 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
       );
     },
   );
+  await navigator.push(route);
+  await route.completed;
   idCtrl.dispose();
   aliasCtrl.dispose();
 }
