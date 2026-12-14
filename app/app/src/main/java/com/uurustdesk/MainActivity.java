@@ -85,6 +85,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     private record ServerConfig(String address, String key) {}
 
+    private Configuration lastConfiguration;
     private SharedPreferences preferences;
     private WindowsLoginStore windowsLoginStore;
     private String windowsLoginScope;
@@ -175,6 +176,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        lastConfiguration = new Configuration(getResources().getConfiguration());
         preferences = getSharedPreferences("uuRustDesk", MODE_PRIVATE);
         windowsLoginStore = new WindowsLoginStore(this);
         JSONArray saved = array(preferences.getString("recent", "[]"));
@@ -246,6 +248,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     private void styleWindow(boolean inSession) {
         Window window = getWindow();
+        window.setBackgroundDrawableResource(inSession ? android.R.color.black : R.color.home_page);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(inSession);
         }
@@ -276,7 +279,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            controller.setSystemBarsAppearance(inSession ? 0 : lightBars, lightBars);
+            controller.setSystemBarsAppearance(inSession || HomeTheme.isDark(this) ? 0 : lightBars, lightBars);
             int hiddenBars = WindowInsets.Type.navigationBars();
             if (inSession) hiddenBars |= WindowInsets.Type.statusBars();
             else controller.show(WindowInsets.Type.statusBars());
@@ -284,8 +287,10 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         } else {
             int flags = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
             flags |= inSession ? View.SYSTEM_UI_FLAG_FULLSCREEN : View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (!inSession && !HomeTheme.isDark(this)) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
             decor.setSystemUiVisibility(flags);
         }
     }
@@ -1166,11 +1171,67 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                         syncAccountKeymaps(false);
                     })
                     .setNeutralButton("退出登录", (d, w) -> logoutAccount())
-                    .setNegativeButton("关闭", null)
+                    .setNegativeButton("修改登录密码", (d, w) -> showChangePasswordDialog())
                     .show();
             return;
         }
         showAuthDialog();
+    }
+
+    private void showChangePasswordDialog() {
+        String baseUrl = resolveApiBaseUrl();
+        if (baseUrl == null || !isAccountLoggedIn()) return;
+        String token = accountToken;
+        ConnectionDialog dialog = new ConnectionDialog(this, "修改登录密码",
+                "修改账号登录密码后，所有客户端均需重新登录。新密码至少 6 个字符，最多 72 字节。", "修改密码");
+        int passwordType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        EditText oldField = dialog.addField("原密码", "输入原密码", "", passwordType);
+        EditText newField = dialog.addField("新密码", "输入新密码", "", passwordType);
+        EditText confirmField = dialog.addField("确认新密码", "再次输入新密码", "", passwordType);
+        boolean[] busy = {false};
+        Runnable submit = () -> {
+            if (busy[0]) return;
+            String oldPassword = oldField.getText().toString();
+            String newPassword = newField.getText().toString();
+            if (oldPassword.isEmpty()) {
+                dialog.showError(oldField, "请输入原密码");
+                return;
+            }
+            int length = newPassword.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (newPassword.codePointCount(0, newPassword.length()) < 6 || length > 72) {
+                dialog.showError(newField, "新密码至少 6 个字符，最多 72 字节");
+                return;
+            }
+            if (newPassword.equals(oldPassword)) {
+                dialog.showError(newField, "新密码不能与原密码相同");
+                return;
+            }
+            if (!newPassword.equals(confirmField.getText().toString())) {
+                dialog.showError(confirmField, "两次输入的新密码不一致");
+                return;
+            }
+            busy[0] = true;
+            dialog.setActionEnabled(false);
+            accountTasks.submit(() -> {
+                AccountSyncClient.SimpleResult result = AccountSyncClient.changePassword(
+                        baseUrl, token, oldPassword, newPassword);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!token.equals(accountToken)) { dialog.dismiss(); return; }
+                    if (result.ok() || result.unauthorized()) {
+                        clearLocalAccountState();
+                        dialog.dismiss();
+                        toast(result.ok() ? "密码已修改，请使用新密码重新登录" : "登录已过期，请重新登录");
+                    } else {
+                        busy[0] = false;
+                        dialog.setActionEnabled(true);
+                        dialog.showError(oldField, result.error());
+                    }
+                });
+            });
+        };
+        setSubmitAction(confirmField, EditorInfo.IME_ACTION_DONE, submit);
+        showHomeDialog(dialog, submit);
     }
 
     private void showAuthDialog() {
@@ -2088,12 +2149,24 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     @Override public void onConfigurationChanged(Configuration configuration) {
+        int changes = lastConfiguration == null ? ActivityInfo.CONFIG_ORIENTATION
+                : lastConfiguration.diff(configuration);
+        lastConfiguration = new Configuration(configuration);
         super.onConfigurationChanged(configuration);
+        setTheme(R.style.AppTheme);
+        if (home != null) home.updateTheme();
+        if (homeDialog != null) homeDialog.updateTheme();
+        if (remote == null) {
+            styleWindow(false);
+            applySystemBars(false);
+        }
         if (remote != null) {
-            keyMapping.release();
+            // 系统只切换主题时保留远程画面的缩放、位置和正在使用的按键。
+            boolean viewportChanged = (changes & ~ActivityInfo.CONFIG_UI_MODE) != 0;
+            if (viewportChanged) keyMapping.release();
             styleWindow(true);
             applySystemBars(true);
-            remote.resetViewport();
+            if (viewportChanged) remote.resetViewport();
         }
     }
 

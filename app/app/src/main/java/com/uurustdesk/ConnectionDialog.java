@@ -33,25 +33,30 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
+
 final class ConnectionDialog extends Dialog {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
-    private static final int BRAND = 0xFF5149EB;
-    private static final int TEXT = 0xFF211E2E;
-    private static final int SECONDARY_TEXT = 0xFF585468;
-    private static final int HINT = 0xFF6D687D;
-    private static final int DIVIDER = 0xFFE7E4EF;
-    private static final int FIELD_FILL = 0xFFF5F4F9;
-    private static final int FIELD_FOCUSED = 0xFFF7F5FF;
-    private static final int ERROR = 0xFFAE243D;
-    private static final int ERROR_FILL = 0xFFFFF3F5;
+    private static final int BRAND = R.color.dialog_brand;
+    private static final int TEXT = R.color.dialog_text;
+    private static final int SECONDARY_TEXT = R.color.dialog_secondary_text;
+    private static final int HINT = R.color.dialog_hint;
+    private static final int DIVIDER = R.color.dialog_divider;
+    private static final int FIELD_FILL = R.color.dialog_field_fill;
+    private static final int FIELD_FOCUSED = R.color.dialog_field_focused;
+    private static final int ERROR = R.color.dialog_error;
+    private static final int ERROR_FILL = R.color.dialog_error_fill;
 
+    private final List<Runnable> themeUpdates = new ArrayList<>();
     private final LinearLayout body;
     private final Button actionButton;
     private final ArrayMap<EditText, TextView> fieldErrors = new ArrayMap<>();
 
     ConnectionDialog(Context context, String title, String message, String actionLabel) {
-        super(context, android.R.style.Theme_Material_Light_Dialog_NoActionBar);
+        super(context, HomeTheme.isDark(context) ? android.R.style.Theme_Material_Dialog_NoActionBar
+                : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         setTitle(title);
 
         // 让系统为浮动窗口避开系统栏和键盘，卡片整体可滚动以保留两个操作入口。
@@ -64,7 +69,7 @@ final class ConnectionDialog extends Dialog {
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec);
             }
         };
-        card.setBackground(rounded(Color.WHITE, 24, Color.TRANSPARENT, 0));
+        bindTheme(() -> card.setBackground(rounded(R.color.home_card, 24, Color.TRANSPARENT, 0)));
         card.setClipToOutline(true);
         card.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         card.setFocusableInTouchMode(true);
@@ -104,9 +109,9 @@ final class ConnectionDialog extends Dialog {
         actions.addView(divider(context), new LinearLayout.LayoutParams(dp(1), MATCH));
         actionButton = button(context, actionLabel, BRAND);
         actionButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        actionButton.setTextColor(new ColorStateList(
+        bindTheme(() -> actionButton.setTextColor(new ColorStateList(
                 new int[][]{{-android.R.attr.state_enabled}, new int[0]},
-                new int[]{HINT, BRAND}));
+                new int[]{getContext().getColor(HINT), getContext().getColor(BRAND)})));
         actionButton.setEnabled(false);
         actions.addView(actionButton, new LinearLayout.LayoutParams(0, MATCH, 1f));
 
@@ -122,25 +127,45 @@ final class ConnectionDialog extends Dialog {
         window.setDimAmount(0.36f);
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
-        }
+        updateSystemBars();
         setCanceledOnTouchOutside(true);
         card.requestFocus();
     }
 
     @Override public void onAttachedToWindow() {
         super.onAttachedToWindow();
+        updateSystemBars();
+    }
+
+    private void updateSystemBars() {
         // 状态栏保持可见，导航栏可通过边缘滑动临时呼出。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowInsetsController controller = getWindow().getInsetsController();
             if (controller == null) return;
+            int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            controller.setSystemBarsAppearance(HomeTheme.isDark(getContext()) ? 0 : lightBars, lightBars);
             controller.setSystemBarsBehavior(
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             controller.show(WindowInsets.Type.statusBars());
             controller.hide(WindowInsets.Type.navigationBars());
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            if (!HomeTheme.isDark(getContext())) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
         }
+    }
+
+    void updateTheme() {
+        for (Runnable update : themeUpdates) update.run();
+        updateSystemBars();
+    }
+
+    private void bindTheme(Runnable update) {
+        themeUpdates.add(update);
+        update.run();
     }
 
     EditText addField(String label, String hint, String value, int inputType) {
@@ -157,8 +182,12 @@ final class ConnectionDialog extends Dialog {
         input.setImeOptions(EditorInfo.IME_ACTION_UNSPECIFIED
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         input.setTextSize(16);
-        input.setTextColor(TEXT);
-        input.setHintTextColor(HINT);
+        bindTheme(() -> {
+            input.setTextColor(getContext().getColor(TEXT));
+            input.setHintTextColor(getContext().getColor(HINT));
+            TextView error = fieldErrors.get(input);
+            input.setBackground(fieldBackground(error != null && error.getVisibility() == View.VISIBLE));
+        });
         input.setHint(hint);
         input.setText(value);
         input.setMinHeight(dp(48));
@@ -268,9 +297,9 @@ final class ConnectionDialog extends Dialog {
 
     private GradientDrawable rounded(int fill, int radius, int stroke, int strokeWidth) {
         GradientDrawable shape = new GradientDrawable();
-        shape.setColor(fill);
+        shape.setColor(getContext().getColor(fill));
         shape.setCornerRadius(dp(radius));
-        if (strokeWidth > 0) shape.setStroke(dp(strokeWidth), stroke);
+        if (strokeWidth > 0) shape.setStroke(dp(strokeWidth), getContext().getColor(stroke));
         return shape;
     }
 
@@ -278,7 +307,7 @@ final class ConnectionDialog extends Dialog {
         Button button = new Button(context, null, android.R.attr.borderlessButtonStyle);
         button.setText(label);
         button.setTextSize(16);
-        button.setTextColor(color);
+        bindTheme(() -> button.setTextColor(getContext().getColor(color)));
         button.setAllCaps(false);
         button.setLetterSpacing(0);
         button.setGravity(Gravity.CENTER);
@@ -299,17 +328,17 @@ final class ConnectionDialog extends Dialog {
         return layout;
     }
 
-    private static TextView text(Context context, String value, int size, int color) {
+    private TextView text(Context context, String value, int size, int color) {
         TextView view = new TextView(context);
         view.setText(value);
         view.setTextSize(size);
-        view.setTextColor(color);
+        bindTheme(() -> view.setTextColor(getContext().getColor(color)));
         return view;
     }
 
-    private static View divider(Context context) {
+    private View divider(Context context) {
         View view = new View(context);
-        view.setBackgroundColor(DIVIDER);
+        bindTheme(() -> view.setBackgroundColor(getContext().getColor(DIVIDER)));
         view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         return view;
     }

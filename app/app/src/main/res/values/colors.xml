@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="home_page">#F5F7FA</color>
+    <color name="home_card">#FFFFFF</color>
+    <color name="home_ink">#192333</color>
+    <color name="home_secondary">#566379</color>
+    <color name="home_border">#E5EAF1</color>
+    <color name="home_blue">#275BD6</color>
+    <color name="home_tint">#E8F2FF</color>
+    <color name="home_ripple">#19275BD6</color>
+    <color name="home_success">#13764A</color>
+    <color name="home_success_tint">#E5F4EC</color>
+    <color name="home_warning">#855415</color>
+    <color name="home_warning_tint">#FFF1D9</color>
+    <color name="home_error">#AA302C</color>
+    <color name="home_error_tint">#FCEBE9</color>
+    <color name="home_neutral_tint">#E9EDF3</color>
+    <color name="dialog_brand">#5149EB</color>
+    <color name="dialog_text">#211E2E</color>
+    <color name="dialog_secondary_text">#585468</color>
+    <color name="dialog_hint">#6D687D</color>
+    <color name="dialog_divider">#E7E4EF</color>
+    <color name="dialog_field_fill">#F5F4F9</color>
+    <color name="dialog_field_focused">#F7F5FF</color>
+    <color name="dialog_error">#AE243D</color>
+    <color name="dialog_error_fill">#FFF3F5</color>
+</resources>

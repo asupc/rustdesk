@@ -217,6 +217,17 @@ final class AccountSyncClient {
                 selections != null ? selections : new JSONObject(), "");
     }
 
+    static SimpleResult changePassword(String baseUrl, String token, String oldPassword, String newPassword) {
+        JSONObject body = new JSONObject();
+        try {
+            body.put("old_password", oldPassword);
+            body.put("new_password", newPassword);
+        } catch (org.json.JSONException error) {
+            return new SimpleResult(false, false, "无法生成修改密码请求");
+        }
+        return parseSimpleResponse(request("POST", baseUrl + "/api/account/password", token, body.toString()));
+    }
+
     static void logout(String baseUrl, String token) {
         if (baseUrl == null || token == null || token.isEmpty()) return;
         try {

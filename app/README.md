@@ -71,6 +71,10 @@ Copy-Item "$project\native\windows\src\server\key_mapping.rs" .\src\server\key_m
 
 同账号免密连接要求被控端启用该选项并登录同一账号。Android 构建脚本会自动应用 `native/rustdesk-account-ticket.patch`，让签名票据直接进入登录消息，避免按设备密码哈希或记住票据。修改此补丁后必须重新执行原生核心构建，再打包 APK；仅运行 Gradle 会继续使用已有原生库。
 
+## 修改账号登录密码
+
+登录后打开「账号同步 → 修改登录密码」，输入原密码、新密码和确认新密码。新密码至少 6 个字符，UTF-8 编码最多 72 字节。修改成功后，所有客户端都需要使用新密码重新登录。服务端需要更新至支持 `/api/account/password` 的版本。
+
 ## 源码位置
 
 RustDesk 基线为 `95cca3f661f635b3cc85c04935fe8d96d8f432ef`（`1.5.3`），`libs/hbb_common` 使用该提交记录的子模块版本。下列路径相对于 RustDesk 源码根目录。

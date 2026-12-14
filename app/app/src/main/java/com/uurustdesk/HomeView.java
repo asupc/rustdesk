@@ -24,6 +24,8 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -43,44 +45,76 @@ public final class HomeView extends LinearLayout {
         void refreshDevices();
     }
 
-    private static final int PAGE = 0xFFF5F7FA;
-    private static final int CARD = Color.WHITE;
-    private static final int INK = 0xFF192333;
-    private static final int SECONDARY = 0xFF566379;
-    private static final int BORDER = 0xFFE5EAF1;
-    private static final int BLUE = 0xFF275BD6;
-    private static final int TINT = 0xFFE8F2FF;
-    private static final int RIPPLE = 0x19275BD6;
-    private static final int SUCCESS = 0xFF13764A;
-    private static final int SUCCESS_TINT = 0xFFE5F4EC;
-    private static final int WARNING = 0xFF855415;
-    private static final int WARNING_TINT = 0xFFFFF1D9;
-    private static final int ERROR = 0xFFAA302C;
-    private static final int ERROR_TINT = 0xFFFCEBE9;
+    private int PAGE;
+    private int CARD;
+    private int INK;
+    private int SECONDARY;
+    private int BORDER;
+    private int BLUE;
+    private int TINT;
+    private int RIPPLE;
+    private int SUCCESS;
+    private int SUCCESS_TINT;
+    private int WARNING;
+    private int WARNING_TINT;
+    private int ERROR;
+    private int ERROR_TINT;
+    private int NEUTRAL_TINT;
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
     private final Actions actions;
-    private final LinearLayout deviceList;
+    private LinearLayout deviceList;
     private final Map<String, PeerItem> peerItems = new HashMap<>();
     private final Map<String, NativeSession.PeerStatus> peerStatuses = new HashMap<>();
-    private final LinearLayout connectionNotice;
-    private final TextView connectionNoticeText;
-    private final Button connectionRetry;
-    private final FrameLayout serverControl;
-    private final LinearLayout serverBadge;
-    private final FrameLayout serverIndicator;
-    private final LinearLayout accountBar;
-    private final TextView accountLabel;
-    private final TextView accountActionBadge;
-    private final TextView listHeading;
-    private final TextView refreshHint;
+    private LinearLayout connectionNotice;
+    private TextView connectionNoticeText;
+    private Button connectionRetry;
+    private FrameLayout serverControl;
+    private LinearLayout serverBadge;
+    private FrameLayout serverIndicator;
+    private LinearLayout accountBar;
+    private TextView accountLabel;
+    private TextView accountActionBadge;
+    private TextView listHeading;
+    private TextView refreshHint;
+    private ScrollView deviceScroll;
     private boolean refreshing;
     private final Set<String> syncedPeerIds = new LinkedHashSet<>();
     private final Set<String> passwordlessPeerIds = new LinkedHashSet<>();
 
+    private NativeSession.ServerStatus serverStatus = NativeSession.ServerStatus.UNCONFIGURED;
+    private String accountUsername = "";
+    private int accountDeviceCount;
+    private List<String> recentPeers = Collections.emptyList();
+    private Function<String, String> peerName = id -> "";
+    private String failedPeer;
+    private String failureMessage;
+    private boolean darkTheme;
+
     public HomeView(Context context, Actions actions) {
         super(context);
         this.actions = Objects.requireNonNull(actions, "actions");
+        buildContent();
+    }
+
+    private void buildContent() {
+        Context context = getContext();
+        darkTheme = HomeTheme.isDark(context);
+        PAGE = context.getColor(R.color.home_page);
+        CARD = context.getColor(R.color.home_card);
+        INK = context.getColor(R.color.home_ink);
+        SECONDARY = context.getColor(R.color.home_secondary);
+        BORDER = context.getColor(R.color.home_border);
+        BLUE = context.getColor(R.color.home_blue);
+        TINT = context.getColor(R.color.home_tint);
+        RIPPLE = context.getColor(R.color.home_ripple);
+        SUCCESS = context.getColor(R.color.home_success);
+        SUCCESS_TINT = context.getColor(R.color.home_success_tint);
+        WARNING = context.getColor(R.color.home_warning);
+        WARNING_TINT = context.getColor(R.color.home_warning_tint);
+        ERROR = context.getColor(R.color.home_error);
+        ERROR_TINT = context.getColor(R.color.home_error_tint);
+        NEUTRAL_TINT = context.getColor(R.color.home_neutral_tint);
         setOrientation(VERTICAL);
         setBackgroundColor(PAGE);
         setFocusableInTouchMode(true);
@@ -108,7 +142,7 @@ public final class HomeView extends LinearLayout {
 
         serverIndicator = new FrameLayout(context);
         serverBadge.addView(serverIndicator, new LayoutParams(dp(14), dp(14)));
-        setServerStatus(NativeSession.ServerStatus.UNCONFIGURED);
+        setServerStatus(serverStatus);
 
         LinearLayout titleRow = row();
         titleRow.setBaselineAligned(false);
@@ -157,6 +191,7 @@ public final class HomeView extends LinearLayout {
         addBlock(header, connectionNotice, 4);
 
         ScrollView scroll = new RefreshScrollView(context);
+        deviceScroll = scroll;
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
@@ -177,6 +212,20 @@ public final class HomeView extends LinearLayout {
         deviceList.setClipToOutline(true);
         addBlock(content, deviceList, 10);
         requestFocus();
+    }
+
+    void updateTheme() {
+        if (darkTheme == HomeTheme.isDark(getContext())) return;
+        int scrollY = deviceScroll.getScrollY();
+        removeAllViews();
+        peerItems.clear();
+        buildContent();
+        setServerStatus(serverStatus);
+        setAccountState(accountUsername, accountDeviceCount, refreshing);
+        setRecentPeers(recentPeers, peerName);
+        if (failedPeer != null) showConnectionFailure(failedPeer, failureMessage);
+        deviceScroll.post(() -> deviceScroll.scrollTo(0, scrollY));
+        requestApplyInsets();
     }
 
     private final class RefreshScrollView extends ScrollView {
@@ -237,6 +286,8 @@ public final class HomeView extends LinearLayout {
     }
 
     void showConnectionFailure(String peerId, String message) {
+        failedPeer = peerId;
+        failureMessage = message;
         connectionNotice.setVisibility(VISIBLE);
         connectionNoticeText.setText(message);
         connectionRetry.setContentDescription("重试连接设备 " + peerId);
@@ -244,11 +295,15 @@ public final class HomeView extends LinearLayout {
     }
 
     void clearConnectionFailure() {
+        failedPeer = null;
+        failureMessage = null;
         connectionNotice.setVisibility(GONE);
         connectionRetry.setOnClickListener(null);
     }
 
     void setAccountState(String username, int syncedCount, boolean syncing) {
+        accountUsername = username;
+        accountDeviceCount = syncedCount;
         refreshing = syncing;
         refreshHint.setText("正在刷新...");
         refreshHint.setVisibility(syncing ? VISIBLE : GONE);
@@ -295,8 +350,9 @@ public final class HomeView extends LinearLayout {
     }
 
     void setServerStatus(NativeSession.ServerStatus status) {
+        serverStatus = status;
         BadgeStyle style = switch (status) {
-            case UNCONFIGURED -> new BadgeStyle("未配置", "自建服务未配置", SECONDARY, 0xFFE9EDF3);
+            case UNCONFIGURED -> new BadgeStyle("未配置", "自建服务未配置", SECONDARY, NEUTRAL_TINT);
             case CHECKING -> new BadgeStyle("连接中", "正在连接自建服务并校验 Key", BLUE, TINT);
             case VERIFIED -> new BadgeStyle("已连接", "自建服务已连接", SUCCESS, SUCCESS_TINT);
             case KEY_REJECTED -> new BadgeStyle("Key 校验失败", "自建服务地址可达，Key 校验失败", ERROR, ERROR_TINT);
@@ -346,9 +402,9 @@ public final class HomeView extends LinearLayout {
     private void updatePeerStatus(String id, PeerItem item) {
         BadgeStyle style = switch (peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN)) {
             case ONLINE -> new BadgeStyle("在线", "在线", SUCCESS, SUCCESS_TINT);
-            case OFFLINE -> new BadgeStyle("离线", "离线", SECONDARY, 0xFFE9EDF3);
+            case OFFLINE -> new BadgeStyle("离线", "离线", SECONDARY, NEUTRAL_TINT);
             case CHECKING -> new BadgeStyle("检测中", "正在检测在线状态", BLUE, TINT);
-            case UNKNOWN -> new BadgeStyle("状态未知", "在线状态未知", SECONDARY, 0xFFE9EDF3);
+            case UNKNOWN -> new BadgeStyle("状态未知", "在线状态未知", SECONDARY, NEUTRAL_TINT);
         };
         item.badge().setText(style.text());
         item.badge().setTextColor(style.color());
@@ -358,6 +414,8 @@ public final class HomeView extends LinearLayout {
 
     /** 在界面线程更新最近记录，按调用方给出的顺序展示。 */
     public void setRecentPeers(List<String> peers, Function<String, String> readName) {
+        recentPeers = peers == null ? Collections.emptyList() : new ArrayList<>(peers);
+        peerName = readName;
         Set<String> ids = new LinkedHashSet<>();
         if (peers != null) {
             for (String peer : peers) {
