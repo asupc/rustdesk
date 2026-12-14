@@ -85,3 +85,9 @@ docker compose --env-file rustdesk.env -f rustdesk.compose.yml logs --tail=100 h
 ## Installation
 
 Please follow this [doc](https://rustdesk.com/docs/en/self-host/rustdesk-server-oss/)
+
+## 修改账号登录密码
+
+独立 Android 客户端在「账号同步 → 修改登录密码」，Flutter 桌面端在首页账号卡片，Flutter 移动端在「设置 → 账号」，Web 端在顶部锁图标，旧 Sciter 客户端在菜单中提供修改入口。输入原密码、新密码和确认新密码即可修改。新密码至少 6 个字符，UTF-8 编码最多 72 字节，不能与原密码相同。
+
+各端统一调用 `POST /api/account/password`，使用 `Authorization: Bearer <access_token>`，JSON 请求体为 `{"old_password":"原密码","new_password":"新密码"}`。成功返回 `{"ok":true}`，账号的所有旧登录凭证立即失效，各客户端需要使用新密码重新登录。此功能需要同步更新 `hbbs` 与客户端。

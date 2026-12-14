@@ -295,6 +295,23 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn change_account_password(
+        &self,
+        account_id: &str,
+        token_version: i64,
+        password_hash: &str,
+    ) -> ResultType<bool> {
+        let res = sqlx::query(
+            "update account set password_hash = ?, token_version = token_version + 1, updated_at = current_timestamp where id = ? and token_version = ?",
+        )
+        .bind(password_hash)
+        .bind(account_id)
+        .bind(token_version)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn delete_account_by_username(&self, username: &str) -> ResultType<bool> {
         let Some(account) = self.get_account_by_username(username).await? else {
             return Ok(false);
@@ -457,6 +474,24 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use hbb_common::tokio;
+    #[tokio::test]
+    async fn password_change_invalidates_tokens_and_rejects_stale_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("password.sqlite3");
+        let db = super::Database::new(path.to_str().unwrap()).await.unwrap();
+        let account = db.create_account("alice", "old-hash", "Alice").await.unwrap();
+        let other = db.create_account("bob", "bob-hash", "Bob").await.unwrap();
+        assert!(db.change_account_password(&account.id, account.token_version, "new-hash").await.unwrap());
+        assert!(!db.change_account_password(&account.id, account.token_version, "stale-hash").await.unwrap());
+        let updated = db.get_account_by_id(&account.id).await.unwrap().unwrap();
+        assert_eq!(updated.password_hash, "new-hash");
+        assert_eq!(updated.token_version, account.token_version + 1);
+        assert_eq!(db.get_account_by_id(&other.id).await.unwrap().unwrap().password_hash, "bob-hash");
+        drop(db);
+        let db = super::Database::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(db.get_account_by_id(&account.id).await.unwrap().unwrap().token_version, updated.token_version);
+    }
+
     #[tokio::test]
     async fn account_device_remarks_survive_sync_and_restart() {
         let dir = tempfile::tempdir().unwrap();

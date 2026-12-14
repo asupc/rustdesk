@@ -639,11 +639,27 @@ impl RendezvousServer {
                     }
                     let mut msg_out = RendezvousMessage::new();
                     if !rr.relay_server.is_empty() {
-                        if self.is_lan(addr_b) {
-                            // https://github.com/rustdesk/rustdesk-server/issues/24
-                            rr.relay_server = self.inner.local_ip.clone();
-                        } else if rr.relay_server == self.inner.local_ip {
-                            rr.relay_server = self.get_relay_server(addr.ip(), addr_b.ip());
+                        let requester_is_lan = self.is_lan(addr_b);
+                        let fallback = if requester_is_lan {
+                            String::new()
+                        } else {
+                            self.get_relay_server(addr.ip(), addr_b.ip())
+                        };
+                        let rewritten = rewrite_relay_response_server(
+                            &rr.relay_server,
+                            requester_is_lan,
+                            addr_b.ip(),
+                            &self.inner.local_ip,
+                            &fallback,
+                        );
+                        if rewritten != rr.relay_server {
+                            log::debug!(
+                                "Rewriting relay_server in RelayResponse for {}: {} -> {}",
+                                addr_b,
+                                rr.relay_server,
+                                rewritten
+                            );
+                            rr.relay_server = rewritten;
                         }
                     }
                     msg_out.set_relay_response(rr);
@@ -1407,6 +1423,84 @@ impl RendezvousServer {
     }
 }
 
+fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[..6] == [0, 0, 0, 0, 0, 0xffff] {
+                let mapped = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_non_global_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_non_global_relay_host(relay_server: &str) -> bool {
+    let mut s = relay_server.trim();
+    for scheme in ["wss://", "ws://", "https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some((host_port, _)) = s.split_once('/') {
+        s = host_port;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            s = host;
+        }
+    } else if let Some((host, port)) = s.rsplit_once(':') {
+        if !host.contains(':') && port.parse::<u16>().is_ok() {
+            s = host;
+        }
+    }
+    s.parse::<IpAddr>()
+        .map(is_non_global_ip)
+        .unwrap_or(false)
+}
+
+fn rewrite_relay_response_server(
+    reported: &str,
+    requester_is_lan: bool,
+    requester_ip: IpAddr,
+    local_ip: &str,
+    fallback_relay: &str,
+) -> String {
+    if reported.is_empty() {
+        return String::new();
+    }
+    if requester_is_lan {
+        return local_ip.to_owned();
+    }
+    if reported == local_ip {
+        return fallback_relay.to_owned();
+    }
+    if !is_non_global_ip(requester_ip)
+        && is_non_global_relay_host(reported)
+        && !fallback_relay.is_empty()
+    {
+        return fallback_relay.to_owned();
+    }
+    reported.to_owned()
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
     let rs = Arc::new(Mutex::new(Vec::new()));
@@ -1618,5 +1712,32 @@ mod tests {
             assert_eq!(lock.front().unwrap().to_id, format!("peer{}", max % 31));
             assert_eq!(lock.back().unwrap().to_id, format!("peer{}", (max * 2 - 1) % 31));
         }
+    }
+
+    #[test]
+    fn relay_response_rewrites_private_relay_for_public_requester() {
+        let public_ip = IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114));
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+
+        assert_eq!(
+            rewrite_relay_response_server("192.168.1.71", false, public_ip, "172.18.0.2", "rustdesk.678120.cn"),
+            "rustdesk.678120.cn"
+        );
+        assert_eq!(
+            rewrite_relay_response_server("192.168.1.71", false, lan_ip, "172.18.0.2", "rustdesk.678120.cn"),
+            "192.168.1.71"
+        );
+        assert_eq!(
+            rewrite_relay_response_server("rustdesk.678120.cn", false, public_ip, "172.18.0.2", "rustdesk.678120.cn"),
+            "rustdesk.678120.cn"
+        );
+        assert_eq!(
+            rewrite_relay_response_server("192.168.1.71", false, public_ip, "172.18.0.2", ""),
+            "192.168.1.71"
+        );
+        assert_eq!(
+            rewrite_relay_response_server("192.168.1.71", true, lan_ip, "172.18.0.2", "rustdesk.678120.cn"),
+            "172.18.0.2"
+        );
     }
 }

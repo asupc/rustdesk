@@ -116,6 +116,12 @@ struct LoginPayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct ChangePasswordPayload {
+    old_password: String,
+    new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct CurrentUserPayload {
     #[serde(default)]
     id: String,
@@ -524,6 +530,66 @@ async fn handle_current_user(
         }
     }
     Json(UserResponse::from(&account)).into_response()
+}
+
+async fn handle_change_password(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> Response {
+    let account = match authenticate(&headers, &state).await {
+        Ok(account) => account,
+        Err(response) => return response,
+    };
+    if payload.old_password.is_empty() || payload.new_password.chars().count() < 6
+        || payload.new_password.len() > 72 {
+        return json_error(StatusCode::BAD_REQUEST, "请输入原密码，新密码至少 6 个字符，最多 72 字节");
+    }
+    if payload.old_password == payload.new_password {
+        return json_error(StatusCode::BAD_REQUEST, "新密码不能与原密码相同");
+    }
+    let rate_key = account.username.to_lowercase();
+    let now_ts = Utc::now().timestamp();
+    if let Ok(mut map) = state.login_failures.lock() {
+        let entry = map.entry(rate_key.clone()).or_default();
+        entry.retain(|ts| now_ts - *ts < LOGIN_RATE_LIMIT_WINDOW_SECS);
+        if entry.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, "密码错误次数过多，请 5 分钟后再试");
+        }
+    }
+    let old_hash = account.password_hash.clone();
+    let result = hbb_common::tokio::task::spawn_blocking(move || {
+        if !bcrypt::verify(&payload.old_password, &old_hash)? {
+            return Ok(None);
+        }
+        bcrypt::hash(&payload.new_password, bcrypt::DEFAULT_COST).map(Some)
+    }).await;
+    let new_hash = match result {
+        Ok(Ok(Some(hash))) => hash,
+        Ok(Ok(None)) => {
+            if let Ok(mut map) = state.login_failures.lock() {
+                map.entry(rate_key).or_default().push(now_ts);
+            }
+            return json_error(StatusCode::BAD_REQUEST, "原密码错误");
+        }
+        other => {
+            log::error!("Failed to hash account password: {:?}", other);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "修改密码失败");
+        }
+    };
+    match state.pm.db.change_account_password(&account.id, account.token_version, &new_hash).await {
+        Ok(true) => {
+            if let Ok(mut map) = state.login_failures.lock() {
+                map.remove(&rate_key);
+            }
+            Json(json!({"ok": true})).into_response()
+        }
+        Ok(false) => json_error(StatusCode::UNAUTHORIZED, "账号密码已变更，请重新登录"),
+        Err(err) => {
+            log::error!("Failed to change account password: {}", err);
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误")
+        }
+    }
 }
 
 async fn handle_logout(
@@ -1058,6 +1124,7 @@ fn build_router(state: ApiState) -> Router {
         .route("/api/login", post(handle_login))
         .route("/api/currentUser", post(handle_current_user))
         .route("/api/logout", post(handle_logout))
+        .route("/api/account/password", post(handle_change_password))
         .route("/api/login-options", get(handle_login_options))
         .route("/api/account/devices", get(handle_list_devices))
         .route("/api/account/devices/sync", post(handle_sync_devices))
@@ -1112,5 +1179,55 @@ pub(crate) async fn start_api_server(bind_addr: Option<IpAddr>, api_port: u16, p
     };
     if let Err(err) = server.await {
         log::error!("Account API server stopped with error: {}", err);
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+    use hbb_common::tokio;
+
+    #[tokio::test]
+    async fn password_change_requires_old_password_and_invalidates_all_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("password-api.sqlite3");
+        let db = crate::database::Database::new(path.to_str().unwrap()).await.unwrap();
+        let hash = bcrypt::hash("old password", 4).unwrap();
+        let account = db.create_account("alice", &hash, "Alice").await.unwrap();
+        let state = ApiState {
+            pm: PeerMap::with_database(db),
+            jwt_secret: Arc::new("test-secret".to_owned()),
+            consumed_tickets: Default::default(),
+            revoked_tokens: Default::default(),
+            login_failures: Default::default(),
+        };
+        let headers_for = |token: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+            headers
+        };
+        let first = headers_for(issue_token(&account, &state.jwt_secret).unwrap());
+        let second = headers_for(issue_token(&account, &state.jwt_secret).unwrap());
+        let change = |headers, old: &str, new: &str| handle_change_password(
+            Extension(state.clone()), headers,
+            Json(ChangePasswordPayload { old_password: old.into(), new_password: new.into() }),
+        );
+        assert_eq!(change(HeaderMap::new(), "old password", "new password").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(change(first.clone(), "wrong password", "new password").await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(change(first.clone(), "old password", "short").await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(change(first.clone(), "old password", &"a".repeat(73)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(change(first.clone(), "old password", "old password").await.status(), StatusCode::BAD_REQUEST);
+        assert!(authenticate(&first, &state).await.is_ok());
+        assert_eq!(change(first.clone(), "old password", " new password ").await.status(), StatusCode::OK);
+        assert!(authenticate(&first, &state).await.is_err());
+        assert!(authenticate(&second, &state).await.is_err());
+        assert_eq!(change(second, " new password ", "another password").await.status(), StatusCode::UNAUTHORIZED);
+        let updated = state.pm.db.get_account_by_id(&account.id).await.unwrap().unwrap();
+        assert!(!bcrypt::verify("old password", &updated.password_hash).unwrap());
+        assert!(bcrypt::verify(" new password ", &updated.password_hash).unwrap());
+        let fresh = headers_for(issue_token(&updated, &state.jwt_secret).unwrap());
+        assert!(authenticate(&fresh, &state).await.is_ok());
+        state.login_failures.lock().unwrap().insert("alice".into(), vec![Utc::now().timestamp(); LOGIN_RATE_LIMIT_MAX_FAILURES]);
+        assert_eq!(change(fresh, " new password ", "another password").await.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }
