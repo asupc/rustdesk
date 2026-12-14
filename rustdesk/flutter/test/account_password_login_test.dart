@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/uu_design.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -90,6 +92,41 @@ void main() {
     addTearDown(gFFI.dialogManager.dismissAll);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('desktop password dialog uses the account dialog style',
+      (tester) async {
+    for (final brightness in Brightness.values) {
+      late BuildContext pageContext;
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(brightness: brightness),
+        home: Builder(builder: (context) {
+          pageContext = context;
+          return const Scaffold();
+        }),
+      ));
+      final closed = changeAccountPasswordDialog(desktopContext: pageContext);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(UuDialogFrame), findsOneWidget);
+      final fields = tester.widgetList<TextField>(find.byType(TextField));
+      expect(fields.map((field) => field.decoration?.labelText),
+          ['原密码', '新密码', '确认新密码']);
+      expect(fields.every((field) => field.obscureText), isTrue);
+      expect(fields.first.decoration?.fillColor,
+          UuPalette.of(pageContext).fieldFill);
+      await tester.tap(find.text('修改密码'));
+      await tester.pumpAndSettle();
+      expect(find.text('请输入原密码'), findsOneWidget);
+      if (brightness == Brightness.dark) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      } else {
+        await tester.tap(find.text('取消'));
+      }
+      await tester.pumpAndSettle();
+      await closed;
+      expect(find.byType(UuDialogFrame), findsNothing);
+    }
+  });
 
   for (final option in ['', 'N', 'Y']) {
     testWidgets('account password visibility with option "$option"',

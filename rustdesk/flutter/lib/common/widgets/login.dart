@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../common.dart';
 import '../../consts.dart';
+import '../../desktop/widgets/uu_design.dart';
 import './dialog.dart';
 import './oidc_auth_status.dart';
 
@@ -1127,57 +1128,147 @@ Future<bool?> verificationCodeDialog(
   return res;
 }
 
-Future<void> changeAccountPasswordDialog() async {
+Future<void> changeAccountPasswordDialog({BuildContext? desktopContext}) async {
   final oldPassword = TextEditingController();
   final newPassword = TextEditingController();
   final confirmation = TextEditingController();
   String? error;
   bool busy = false;
+  const title = '修改登录密码';
+  const subtitle = '修改账号登录密码后，所有客户端均需重新登录。新密码至少 6 个字符，最多 72 字节。';
+  const confirmLabel = '修改密码';
+  final fields = {
+    '原密码': oldPassword,
+    '新密码': newPassword,
+    '确认新密码': confirmation,
+  };
+
+  Future<void> submit(
+      BuildContext context, StateSetter setState, VoidCallback close) async {
+    if (busy) return;
+    final oldValue = oldPassword.text;
+    final newValue = newPassword.text;
+    final length = utf8.encode(newValue).length;
+    String? validationError;
+    if (oldValue.isEmpty) {
+      validationError = '请输入原密码';
+    } else if (newValue.runes.length < 6 || length > 72) {
+      validationError = '新密码至少 6 个字符，最多 72 字节';
+    } else if (oldValue == newValue) {
+      validationError = '新密码不能与原密码相同';
+    } else if (newValue != confirmation.text) {
+      validationError = '两次输入的新密码不一致';
+    }
+    if (validationError != null) {
+      setState(() => error = validationError);
+      return;
+    }
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    final result = await gFFI.accountSyncModel.changePassword(oldValue, newValue);
+    if (!context.mounted) return;
+    if (result == null) {
+      close();
+      showToast('密码已修改，请使用新密码重新登录');
+    } else {
+      setState(() {
+        busy = false;
+        error = result;
+      });
+    }
+  }
+
   try {
+    if (desktopContext != null) {
+      final navigator = Navigator.of(desktopContext, rootNavigator: true);
+      final route = DialogRoute<void>(
+        context: desktopContext,
+        themes:
+            InheritedTheme.capture(from: desktopContext, to: navigator.context),
+        barrierDismissible: false,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setState) {
+            final p = UuPalette.of(context);
+            void close() => Navigator.of(dialogContext).pop();
+            Future<void> confirm() => submit(context, setState, close);
+
+            return PopScope(
+              canPop: !busy,
+              child: CallbackShortcuts(
+                bindings: {
+                  const SingleActivator(LogicalKeyboardKey.escape): () {
+                    if (!busy) close();
+                  },
+                },
+                child: UuDialogFrame(
+                  title: title,
+                  subtitle: subtitle,
+                  confirmLabel: confirmLabel,
+                  busy: busy,
+                  onCancel: close,
+                  onConfirm: confirm,
+                  content: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final entry in fields.entries) ...[
+                        if (entry.value != oldPassword)
+                          const SizedBox(height: 12),
+                        TextField(
+                          controller: entry.value,
+                          autofocus: entry.value == oldPassword,
+                          decoration: uuDialogInputDecoration(
+                            context: context,
+                            hint: entry.key,
+                          ).copyWith(
+                            labelText: entry.key,
+                            hintText: '',
+                            labelStyle: TextStyle(color: p.secondary),
+                          ),
+                          style: TextStyle(color: p.ink),
+                          obscureText: true,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          enabled: !busy,
+                          textInputAction: entry.value == confirmation
+                              ? TextInputAction.done
+                              : TextInputAction.next,
+                          onSubmitted: entry.value == confirmation
+                              ? (_) => confirm()
+                              : null,
+                        ),
+                      ],
+                      if (error != null) ...[
+                        const SizedBox(height: 10),
+                        Text(error!,
+                            style: TextStyle(color: p.error, fontSize: 12)),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      );
+      await navigator.push(route);
+      await route.completed;
+      return;
+    }
+
     await gFFI.dialogManager.show((setState, close, context) {
-      Future<void> submit() async {
-        if (busy) return;
-        final oldValue = oldPassword.text;
-        final newValue = newPassword.text;
-        final length = utf8.encode(newValue).length;
-        String? validationError;
-        if (oldValue.isEmpty) {
-          validationError = '请输入原密码';
-        } else if (newValue.runes.length < 6 || length > 72) {
-          validationError = '新密码至少 6 个字符，最多 72 字节';
-        } else if (oldValue == newValue) {
-          validationError = '新密码不能与原密码相同';
-        } else if (newValue != confirmation.text) {
-          validationError = '两次输入的新密码不一致';
-        }
-        if (validationError != null) {
-          setState(() => error = validationError);
-          return;
-        }
-        setState(() { busy = true; error = null; });
-        final result = await gFFI.accountSyncModel.changePassword(oldValue, newValue);
-        if (!context.mounted) return;
-        if (result == null) {
-          close();
-          showToast('密码已修改，请使用新密码重新登录');
-        } else {
-          setState(() { busy = false; error = result; });
-        }
-      }
+      Future<void> confirm() => submit(context, setState, close);
 
       return CustomAlertDialog(
-        title: const Text('修改登录密码'),
+        title: const Text(title),
         contentBoxConstraints: const BoxConstraints(maxWidth: 360),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text('修改账号登录密码后，所有客户端均需重新登录。新密码至少 6 个字符，最多 72 字节。'),
-            for (final entry in [
-              MapEntry('原密码', oldPassword),
-              MapEntry('新密码', newPassword),
-              MapEntry('确认新密码', confirmation),
-            ])
+            const Text(subtitle),
+            for (final entry in fields.entries)
               TextField(
                 controller: entry.value,
                 decoration: InputDecoration(labelText: entry.key),
@@ -1191,10 +1282,10 @@ Future<void> changeAccountPasswordDialog() async {
           ],
         ),
         onCancel: () { if (!busy) close(); },
-        onSubmit: busy ? null : submit,
+        onSubmit: busy ? null : confirm,
         actions: [
           dialogButton('Cancel', onPressed: busy ? null : close, isOutline: true),
-          dialogButton('修改密码', onPressed: busy ? null : submit),
+          dialogButton(confirmLabel, onPressed: busy ? null : confirm),
         ],
       );
     });

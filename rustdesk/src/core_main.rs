@@ -750,6 +750,33 @@ pub fn core_main() -> Option<CoreMainAction> {
     return Some(CoreMainAction::StartUi(args));
 }
 
+fn derive_local_config_path(config_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let file_name = config_path.file_name()?.to_str()?;
+    let stem = file_name.strip_suffix(".toml")?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(config_path.with_file_name(format!("{stem}_local.toml")))
+}
+
+fn extract_imported_access_token(local_path: &std::path::Path) -> Option<String> {
+    if !local_path.is_file() {
+        return None;
+    }
+    #[derive(Default, serde_derive::Serialize, serde_derive::Deserialize, Debug)]
+    struct ImportedLocalConfig {
+        #[serde(default)]
+        options: std::collections::HashMap<String, String>,
+    }
+    let local_cfg: ImportedLocalConfig =
+        hbb_common::config::load_path(local_path.to_path_buf());
+    local_cfg
+        .options
+        .get("access_token")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
 fn import_config(path: &str) {
     use hbb_common::{config::*, get_exe_time, get_modified_time};
     let path2 = path.replace(".toml", "2.toml");
@@ -772,6 +799,13 @@ fn import_config(path: &str) {
     if get_modified_time(&path2) > get_modified_time(&Config2::file()) {
         if store_path(Config2::file(), config2).is_err() {
             log::info!("config2 written");
+        }
+    }
+    if let Some(local_path) = derive_local_config_path(path) {
+        if let Some(token) = extract_imported_access_token(&local_path) {
+            LocalConfig::set_option("access_token".to_owned(), token.clone());
+            LocalConfig::set_option("uu-account-token".to_owned(), token);
+            log::info!("imported account access token into service local config");
         }
     }
 }
@@ -1021,5 +1055,52 @@ mod uu_core_main_tests {
         assert!(!should_start_portable_service_on_launch(
             false, true, true, true, false, true, true
         ));
+    }
+}
+
+#[cfg(test)]
+mod uu_import_config_tests {
+    use super::{derive_local_config_path, extract_imported_access_token};
+    use std::path::Path;
+
+    #[test]
+    fn import_config_derives_local_path_and_extracts_access_token() {
+        assert_eq!(
+            derive_local_config_path(Path::new(r"C:\Users\Admin\AppData\Roaming\RustDesk\config\RustDesk.toml"))
+                .as_deref(),
+            Some(Path::new(
+                r"C:\Users\Admin\AppData\Roaming\RustDesk\config\RustDesk_local.toml"
+            ))
+        );
+        assert_eq!(derive_local_config_path(Path::new(".toml")), None);
+        assert_eq!(derive_local_config_path(Path::new("RustDesk.ini")), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "uu-import-config-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            panic!("failed to create test dir: {err}");
+        }
+        let local_file = dir.join("RustDesk_local.toml");
+        assert_eq!(extract_imported_access_token(&local_file), None);
+
+        if let Err(err) = std::fs::write(&local_file, "[options]\naccess_token = '   '\n") {
+            panic!("failed to write empty token config: {err}");
+        }
+        assert_eq!(extract_imported_access_token(&local_file), None);
+
+        if let Err(err) = std::fs::write(
+            &local_file,
+            "[options]\naccess_token = '  sample-token-value  '\n",
+        ) {
+            panic!("failed to write valid token config: {err}");
+        }
+        assert_eq!(
+            extract_imported_access_token(&local_file).as_deref(),
+            Some("sample-token-value")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

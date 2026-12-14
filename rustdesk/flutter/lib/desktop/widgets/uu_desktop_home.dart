@@ -7,11 +7,13 @@ import 'package:provider/provider.dart';
 
 import '../../common.dart';
 import '../../common/widgets/login.dart' show changeAccountPasswordDialog;
+import '../../consts.dart';
 import '../../models/account_sync_model.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
 import '../../models/state_model.dart';
+import '../../utils/multi_window_manager.dart';
 import '../pages/desktop_setting_page.dart';
 import '../pages/desktop_tab_page.dart';
 import '../../mobile/widgets/dialog.dart' show showServerSettings;
@@ -400,6 +402,7 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
               child: Column(
                 children: [
+                  _buildServiceActionItem(context, isOutgoingOnly),
                   _SidebarActionItem(
                     icon: Icons.dns_outlined,
                     label: '自建服务设置',
@@ -418,6 +421,54 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
         ),
       ),
     );
+  }
+
+  Widget _buildServiceActionItem(BuildContext context, bool isOutgoingOnly) {
+    if (!isWindows || bind.isDisableInstallation()) {
+      return const SizedBox.shrink();
+    }
+    if (!bind.mainIsInstalled()) {
+      return Tooltip(
+        message: '安装为 Windows 系统服务后，支持无显示器、锁屏及关闭 mstsc 远程后持续连接',
+        child: _SidebarActionItem(
+          icon: Icons.install_desktop_rounded,
+          label: '安装系统服务',
+          onTap: () async {
+            await rustDeskWinManager.closeAllSubWindows();
+            bind.mainGotoInstall();
+          },
+        ),
+      );
+    }
+    if (bind.mainIsInstalledLowerVersion()) {
+      return Tooltip(
+        message: '检测到新版程序，点击升级已安装的 Windows 系统服务',
+        child: _SidebarActionItem(
+          icon: Icons.system_update_alt_rounded,
+          label: '升级系统服务',
+          onTap: () async {
+            await rustDeskWinManager.closeAllSubWindows();
+            bind.mainUpdateMe();
+          },
+        ),
+      );
+    }
+    if (!isOutgoingOnly &&
+        !mainGetBoolOptionSync(kOptionStopService) &&
+        !bind.mainIsInstalledDaemon(prompt: false)) {
+      return Tooltip(
+        message: '系统服务未运行，点击启动后台服务',
+        child: _SidebarActionItem(
+          icon: Icons.play_circle_outline_rounded,
+          label: '启动系统服务',
+          onTap: () async {
+            await rustDeskWinManager.closeAllSubWindows();
+            await start_service(true);
+          },
+        ),
+      );
+    }
+    return const SizedBox.shrink();
   }
 
   Widget _buildBrandHeader(BuildContext context) {
@@ -725,11 +776,27 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  TextButton.icon(
-                    onPressed: changeAccountPasswordDialog,
-                    icon: const Icon(Icons.lock_outline, size: 16),
+                  OutlinedButton.icon(
+                    onPressed: () =>
+                        changeAccountPasswordDialog(desktopContext: context),
+                    icon: const Icon(Icons.lock_outline, size: 14),
                     label: const Text('修改登录密码'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: p.secondary,
+                      backgroundColor: p.page,
+                      side: BorderSide(color: p.border),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
+                  const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(

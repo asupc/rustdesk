@@ -254,6 +254,15 @@ pub fn get_builtin_option(key: &str) -> String {
 }
 
 #[inline]
+fn should_sync_account_token_to_service(
+    key: &str,
+    is_server: bool,
+    is_installed: bool,
+) -> bool {
+    key == "access_token" && !is_server && is_installed
+}
+
+#[inline]
 pub fn set_local_option(key: String, value: String) {
     #[cfg(windows)]
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
@@ -266,7 +275,21 @@ pub fn set_local_option(key: String, value: String) {
             return;
         }
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let token_to_sync = if should_sync_account_token_to_service(
+        &key,
+        crate::is_server(),
+        crate::platform::is_installed(),
+    ) {
+        Some(value.clone())
+    } else {
+        None
+    };
     LocalConfig::set_option(key.clone(), value);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(token) = token_to_sync {
+        let _ = ipc::set_config("account-access-token", token);
+    }
 }
 
 /// Resolve relative avatar path (e.g. "/avatar/xxx") to absolute URL
@@ -1778,7 +1801,31 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_windows_service_video_save_directory;
+    use super::{should_sync_account_token_to_service, validate_windows_service_video_save_directory};
+
+    #[test]
+    fn account_token_syncs_to_service_only_when_installed_client() {
+        assert!(should_sync_account_token_to_service(
+            "access_token",
+            false,
+            true
+        ));
+        assert!(!should_sync_account_token_to_service(
+            "access_token",
+            true,
+            true
+        ));
+        assert!(!should_sync_account_token_to_service(
+            "access_token",
+            false,
+            false
+        ));
+        assert!(!should_sync_account_token_to_service(
+            "other_key",
+            false,
+            true
+        ));
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

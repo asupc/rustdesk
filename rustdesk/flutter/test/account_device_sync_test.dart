@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -13,12 +14,23 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
+  final syncOptions = <String, String>{};
   final userDefaultOptions = <String, String>{};
   final requests = <Map<String, dynamic>>[];
+  final setLocalOptionCalls = <MapEntry<String, String>>[];
   List<String> queriedIds = [];
   String deviceName = 'Office PC';
   bool rejectRename = false;
   bool rejectSync = false;
+  bool disableInstallation = false;
+  bool outgoingOnly = false;
+  bool disableSettings = false;
+  bool installed = false;
+  bool installedLowerVersion = false;
+  bool installedDaemon = false;
+  int gotoInstallCalls = 0;
+  int updateMeCalls = 0;
+  int startServiceCalls = 0;
   int passwordStatus = 200;
   Map<String, dynamic> response = {};
 
@@ -35,10 +47,44 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<void> mainSetLocalOption(
       {required String key, required String value, dynamic hint}) async {
     options[key] = value;
+    setLocalOptionCalls.add(MapEntry(key, value));
   }
 
   @override
-  Future<String> mainGetOption({required String key, dynamic hint}) async => '';
+  Future<String> mainGetOption({required String key, dynamic hint}) async =>
+      syncOptions[key] ?? '';
+  @override
+  String mainGetOptionSync({required String key, dynamic hint}) =>
+      syncOptions[key] ?? '';
+  @override
+  bool isDisableInstallation({dynamic hint}) => disableInstallation;
+  @override
+  bool isOutgoingOnly({dynamic hint}) => outgoingOnly;
+  @override
+  bool isDisableSettings({dynamic hint}) => disableSettings;
+  @override
+  bool mainIsInstalled({dynamic hint}) => installed;
+  @override
+  bool mainIsInstalledLowerVersion({dynamic hint}) => installedLowerVersion;
+  @override
+  bool mainIsInstalledDaemon({required bool prompt, dynamic hint}) =>
+      installedDaemon;
+  @override
+  bool mainGotoInstall({dynamic hint}) {
+    gotoInstallCalls += 1;
+    return true;
+  }
+
+  @override
+  bool mainUpdateMe({dynamic hint}) {
+    updateMeCalls += 1;
+    return true;
+  }
+
+  @override
+  Future<void> mainStartService({dynamic hint}) async {
+    startServiceCalls += 1;
+  }
   @override
   String mainGetUserDefaultOption({required String key, dynamic hint}) =>
       userDefaultOptions[key] ?? '';
@@ -132,11 +178,22 @@ void main() {
   });
   setUp(() {
     binding.options.clear();
+    binding.syncOptions.clear();
     binding.userDefaultOptions.clear();
     binding.requests.clear();
+    binding.setLocalOptionCalls.clear();
     binding.queriedIds = [];
     binding.rejectRename = false;
     binding.rejectSync = false;
+    binding.disableInstallation = false;
+    binding.outgoingOnly = false;
+    binding.disableSettings = false;
+    binding.installed = false;
+    binding.installedLowerVersion = false;
+    binding.installedDaemon = false;
+    binding.gotoInstallCalls = 0;
+    binding.updateMeCalls = 0;
+    binding.startServiceCalls = 0;
     binding.passwordStatus = 200;
     binding.deviceName = 'Office PC';
     gFFI.accountSyncModel.username.value = '';
@@ -318,6 +375,84 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1100));
 
     expect(binding.userDefaultOptions['custom-fps'], '144');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('restoreSession pushes access_token and uu-account-token to local options',
+      () async {
+    binding.options['access_token'] = 'persisted-account-token';
+    binding.options['user_info'] = jsonEncode({
+      'name': 'test-user',
+      'display_name': 'Test User',
+    });
+
+    await gFFI.accountSyncModel.restoreSession();
+
+    expect(
+      binding.setLocalOptionCalls.any(
+        (entry) =>
+            entry.key == 'uu-account-token' &&
+            entry.value == 'persisted-account-token',
+      ),
+      isTrue,
+    );
+    expect(
+      binding.setLocalOptionCalls.any(
+        (entry) =>
+            entry.key == 'access_token' &&
+            entry.value == 'persisted-account-token',
+      ),
+      isTrue,
+    );
+  });
+
+  testWidgets(
+      'desktop left rail exposes Windows service install, upgrade and start actions',
+      (tester) async {
+    if (!Platform.isWindows) {
+      return;
+    }
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    gFFI.serverModel.serverId.text = '123 456 789';
+
+    binding.installed = false;
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: UuDesktopLeftRail())),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('安装系统服务'), findsOneWidget);
+    await tester.tap(find.text('安装系统服务'));
+    await tester.pumpAndSettle();
+    expect(binding.gotoInstallCalls, 1);
+
+    binding.installed = true;
+    binding.installedLowerVersion = true;
+    await tester.pumpWidget(
+      const MaterialApp(key: ValueKey('upgrade'), home: Scaffold(body: UuDesktopLeftRail())),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('升级系统服务'), findsOneWidget);
+
+    binding.installedLowerVersion = false;
+    binding.installedDaemon = false;
+    await tester.pumpWidget(
+      const MaterialApp(key: ValueKey('start'), home: Scaffold(body: UuDesktopLeftRail())),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('启动系统服务'), findsOneWidget);
+
+    binding.installedDaemon = true;
+    await tester.pumpWidget(
+      const MaterialApp(key: ValueKey('ready'), home: Scaffold(body: UuDesktopLeftRail())),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('安装系统服务'), findsNothing);
+    expect(find.text('升级系统服务'), findsNothing);
+    expect(find.text('启动系统服务'), findsNothing);
+
     await tester.pumpWidget(const SizedBox());
   });
 }

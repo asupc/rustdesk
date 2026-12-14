@@ -155,6 +155,7 @@ class AccountSyncModel {
     }
     if (isLoggedIn) {
       await bind.mainSetLocalOption(key: 'uu-account-token', value: token);
+      await bind.mainSetLocalOption(key: 'access_token', value: token);
       await syncCurrentDevice();
     }
   }

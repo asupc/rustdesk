@@ -1858,6 +1858,10 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         debug,
         "install",
     )?;
+    if let Err(err) = set_start_on_boot(false) {
+        log::warn!("Failed to remove portable start-on-boot entry after install: {err:#}");
+    }
+    config::LocalConfig::set_option(keys::OPTION_START_ON_BOOT.to_owned(), String::new());
     run_after_run_cmds(silent);
     Ok(())
 }

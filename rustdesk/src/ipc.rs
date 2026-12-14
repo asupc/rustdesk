@@ -1093,6 +1093,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                     crate::audio_service::set_voice_call_input_device(Some(value), true);
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
+                } else if name == "account-access-token" {
+                    config::LocalConfig::set_option("access_token".to_owned(), value.clone());
+                    config::LocalConfig::set_option("uu-account-token".to_owned(), value);
                 } else {
                     return;
                 }
