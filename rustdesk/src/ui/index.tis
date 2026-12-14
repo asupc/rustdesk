@@ -543,6 +543,7 @@ class MyIdMenu: Reactor.Component {
                 {!disable_account && (accountLabel ?
                 <li #logout>{translate('Logout')} ({accountLabel})</li> :
                 <li #login>{translate('Login')}</li>)}
+                {!disable_account && accountLabel && <li #change-account-password>修改登录密码</li>}
                 {!disable_change_id && !disable_settings && handler.is_ok_change_id() && key_confirmed && connect_status > 0 ? <li #change-id>{translate('Change ID')}</li> : ""}
                 <div .separator />
                 <li #allow-darktheme><span>{svg_checkmark}</span>{translate('Dark Theme')}</li>
@@ -567,6 +568,10 @@ class MyIdMenu: Reactor.Component {
 
     event click $(li#login) () {
         login();
+    }
+
+    event click $(li#change-account-password) () {
+        changeAccountPassword();
     }
 
     event click $(li#logout) () {
@@ -1538,7 +1543,7 @@ function login() {
             show_progress(false, translate("Username missed"));
             return " ";
         }
-        var pass = (res.password || '').trim();
+        var pass = res.password || '';
         if (!pass) {
             show_progress(false, translate("Password missed"));
             return " ";
@@ -1639,6 +1644,39 @@ function reset_token() {
     if (abComponent) {
         abComponent.update();
     }
+}
+
+function changeAccountPassword() {
+    msgbox("custom-account-password", "修改登录密码", <div .form .set-password>
+        <div>修改成功后，所有客户端均需重新登录。新密码至少 6 个字符，最多 72 字节。</div>
+        <div><span>原密码:</span><input|password name="old_password" .outline-focus /></div>
+        <div><span>新密码:</span><input|password name="new_password" .outline-focus /></div>
+        <div><span>确认新密码:</span><input|password name="confirmation" .outline-focus /></div>
+    </div>, "", function(res=null, show_progress) {
+        if (!res) return;
+        var oldPassword = res.old_password || '';
+        var newPassword = res.new_password || '';
+        if (!oldPassword || !newPassword) {
+            show_progress(false, "请输入原密码和新密码");
+            return " ";
+        }
+        if (oldPassword == newPassword || newPassword != res.confirmation) {
+            show_progress(false, "新密码不能与原密码相同，且两次输入须一致");
+            return " ";
+        }
+        show_progress();
+        httpRequest(handler.get_api_server() + "/api/account/password", #post,
+            {old_password: oldPassword, new_password: newPassword}, function(data) {
+                if (data.error) {
+                    show_progress(false, data.error);
+                    return;
+                }
+                reset_token();
+                show_progress(-1);
+                msgbox("success", "修改登录密码", "密码已修改，请使用新密码重新登录");
+            }, function(err) { show_progress(false, err); }, getHttpHeaders());
+        return " ";
+    });
 }
 
 function logout() {

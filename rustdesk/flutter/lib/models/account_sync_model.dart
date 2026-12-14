@@ -166,7 +166,7 @@ class AccountSyncModel {
       value: enabled ? 'Y' : 'N',
     );
     if (isLoggedIn) {
-      await syncCurrentDevice();
+      return await syncCurrentDevice();
     }
     return null;
   }
@@ -175,14 +175,11 @@ class AccountSyncModel {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final cleanTarget = normalizeUuPeerId(targetPeerId);
     if (token.isEmpty || cleanTarget.isEmpty) return null;
-    final matched = devices.firstWhereOrNull((d) => d.id == cleanTarget);
-    if (matched == null || !matched.allowSameAccountPasswordless) {
-      return null;
-    }
+    final myId = normalizeUuPeerId(await bind.mainGetMyId());
+    if (myId.isNotEmpty && cleanTarget == myId) return null;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return null;
     try {
-      final myId = normalizeUuPeerId(await bind.mainGetMyId());
       final resp = await http.post(
         Uri.parse('$baseUrl/api/account/same-account-ticket'),
         headers: {
@@ -289,6 +286,38 @@ class AccountSyncModel {
     }
   }
 
+  Future<String?> changePassword(String oldPassword, String newPassword) async {
+    final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    if (token.isEmpty) return '请先登录账号';
+    final baseUrl = await resolveApiBaseUrl();
+    if (baseUrl.isEmpty) return '未配置账号服务地址';
+    try {
+      final resp = await http.post(
+        Uri.parse('$baseUrl/api/account/password'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({
+          'old_password': oldPassword,
+          'new_password': newPassword,
+        }),
+      );
+      final body = _decodeJsonMap(resp);
+      if (resp.statusCode == 401) {
+        await _clearLocalSession();
+        return '登录已过期，请重新登录';
+      }
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return (body['error'] ?? '请求失败 (HTTP ${resp.statusCode})').toString();
+      }
+      await _clearLocalSession();
+      return null;
+    } catch (e) {
+      return '无法连接账号服务，请检查网络后重试';
+    }
+  }
+
   Future<void> logout() async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final baseUrl = await resolveApiBaseUrl();
@@ -355,13 +384,12 @@ class AccountSyncModel {
     }
   }
 
-  Future<void> syncCurrentDevice() async {
+  Future<String?> syncCurrentDevice() async {
     final myId = normalizeUuPeerId(await bind.mainGetMyId());
     if (myId.isEmpty) {
-      await refreshDevices();
-      return;
+      return await refreshDevices();
     }
-    await syncPeer(
+    return await syncPeer(
       myId,
       deviceName: _currentHostname(),
       platform: _currentPlatformName(),
@@ -370,7 +398,7 @@ class AccountSyncModel {
     );
   }
 
-  Future<void> syncPeer(
+  Future<String?> syncPeer(
     String peerId, {
     String deviceName = '',
     String platform = '',
@@ -379,9 +407,9 @@ class AccountSyncModel {
   }) async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final cleanId = normalizeUuPeerId(peerId);
-    if (token.isEmpty || cleanId.isEmpty) return;
+    if (token.isEmpty || cleanId.isEmpty) return null;
     final baseUrl = await resolveApiBaseUrl();
-    if (baseUrl.isEmpty) return;
+    if (baseUrl.isEmpty) return '未配置自建服务地址';
     syncing.value = true;
     try {
       // 严禁上传任何设备验证密码
@@ -402,14 +430,22 @@ class AccountSyncModel {
       );
       if (resp.statusCode == 401) {
         await _clearLocalSession();
-        return;
+        return '登录状态已过期，请重新登录';
       }
+      final body = _decodeJsonMap(resp);
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        _applyDevicesFromBody(_decodeJsonMap(resp));
+        _applyDevicesFromBody(body);
         errorMessage.value = '';
+        return null;
       }
+      final msg =
+          (body['error'] ?? '同步失败 (HTTP ${resp.statusCode})').toString();
+      errorMessage.value = msg;
+      return msg;
     } catch (e) {
       debugPrint('AccountSyncModel syncPeer failed: $e');
+      errorMessage.value = '同步设备信息失败';
+      return '同步设备信息失败';
     } finally {
       syncing.value = false;
     }

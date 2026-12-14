@@ -34,7 +34,7 @@ use std::{
     ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::SystemTime,
@@ -58,6 +58,13 @@ mod mobile_wheel;
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
 
+pub(crate) fn should_refresh_same_account_ticket(
+    pass: &str,
+    initial_ticket_used: &AtomicBool,
+) -> bool {
+    crate::client::is_same_account_ticket(pass) && initial_ticket_used.swap(true, Ordering::SeqCst)
+}
+
 #[derive(Clone, Default)]
 pub struct Session<T: InvokeUiSession> {
     pub password: String,
@@ -75,6 +82,7 @@ pub struct Session<T: InvokeUiSession> {
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
     pub reconnect_count: Arc<AtomicUsize>,
+    pub initial_ticket_used: Arc<AtomicBool>,
     pub last_audit_note: Arc<Mutex<String>>,
     pub audit_guid: Arc<Mutex<String>>,
     // Every cursor shape as the peer sent it, compressed, by the id the UI knows it by. The
@@ -493,17 +501,9 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_image_quality(&self, value: String) {
-        let msg = self.lc.write().unwrap().save_image_quality(value.clone());
+        let msg = self.lc.write().unwrap().save_image_quality(value);
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
-        }
-        if value != "custom" {
-            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
-            if custom_fps.unwrap_or(30) != 30 {
-                // non custom quality use 30 fps
-                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
-                self.send(Data::Message(msg));
-            }
         }
     }
 
@@ -1900,6 +1900,14 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     async fn handle_hash(&self, pass: &str, hash: Hash, trust: &mut crate::trusted_devices::client::Session, peer: &mut Stream) -> bool {
+        if should_refresh_same_account_ticket(pass, &self.initial_ticket_used) {
+            let target_id = self.get_id();
+            let refreshed = crate::client::request_same_account_ticket(&target_id)
+                .await
+                .map(|ticket| format!("{}{}", crate::client::SAME_ACCOUNT_TICKET_PREFIX, ticket))
+                .unwrap_or_default();
+            return handle_hash(self.lc.clone(), &refreshed, hash, self, trust, peer).await;
+        }
         handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
     }
 
@@ -2118,4 +2126,22 @@ async fn start_one_port_forward<T: InvokeUiSession>(
 async fn send_note(url: String, id: String, sid: u64, note: String) {
     let body = serde_json::json!({ "id": id, "session_id": sid, "note": note });
     allow_err!(crate::post_request(url, body.to_string(), "").await);
+}
+
+#[cfg(test)]
+mod uu_session_ticket_tests {
+    use super::*;
+
+    #[test]
+    fn same_account_ticket_is_only_used_once_before_refreshing() {
+        let used = AtomicBool::new(false);
+        assert!(!should_refresh_same_account_ticket("plain-password", &used));
+        assert!(!used.load(Ordering::SeqCst));
+
+        let ticket = format!("{}jwt-1", crate::client::SAME_ACCOUNT_TICKET_PREFIX);
+        assert!(!should_refresh_same_account_ticket(&ticket, &used));
+        assert!(used.load(Ordering::SeqCst));
+
+        assert!(should_refresh_same_account_ticket(&ticket, &used));
+    }
 }

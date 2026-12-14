@@ -1127,6 +1127,84 @@ Future<bool?> verificationCodeDialog(
   return res;
 }
 
+Future<void> changeAccountPasswordDialog() async {
+  final oldPassword = TextEditingController();
+  final newPassword = TextEditingController();
+  final confirmation = TextEditingController();
+  String? error;
+  bool busy = false;
+  try {
+    await gFFI.dialogManager.show((setState, close, context) {
+      Future<void> submit() async {
+        if (busy) return;
+        final oldValue = oldPassword.text;
+        final newValue = newPassword.text;
+        final length = utf8.encode(newValue).length;
+        String? validationError;
+        if (oldValue.isEmpty) {
+          validationError = '请输入原密码';
+        } else if (newValue.runes.length < 6 || length > 72) {
+          validationError = '新密码至少 6 个字符，最多 72 字节';
+        } else if (oldValue == newValue) {
+          validationError = '新密码不能与原密码相同';
+        } else if (newValue != confirmation.text) {
+          validationError = '两次输入的新密码不一致';
+        }
+        if (validationError != null) {
+          setState(() => error = validationError);
+          return;
+        }
+        setState(() { busy = true; error = null; });
+        final result = await gFFI.accountSyncModel.changePassword(oldValue, newValue);
+        if (!context.mounted) return;
+        if (result == null) {
+          close();
+          showToast('密码已修改，请使用新密码重新登录');
+        } else {
+          setState(() { busy = false; error = result; });
+        }
+      }
+
+      return CustomAlertDialog(
+        title: const Text('修改登录密码'),
+        contentBoxConstraints: const BoxConstraints(maxWidth: 360),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('修改账号登录密码后，所有客户端均需重新登录。新密码至少 6 个字符，最多 72 字节。'),
+            for (final entry in [
+              MapEntry('原密码', oldPassword),
+              MapEntry('新密码', newPassword),
+              MapEntry('确认新密码', confirmation),
+            ])
+              TextField(
+                controller: entry.value,
+                decoration: InputDecoration(labelText: entry.key),
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enabled: !busy,
+              ),
+            if (error != null) Text(error!, style: const TextStyle(color: Colors.red)),
+            if (busy) const LinearProgressIndicator(),
+          ],
+        ),
+        onCancel: () { if (!busy) close(); },
+        onSubmit: busy ? null : submit,
+        actions: [
+          dialogButton('Cancel', onPressed: busy ? null : close, isOutline: true),
+          dialogButton('修改密码', onPressed: busy ? null : submit),
+        ],
+      );
+    });
+  } finally {
+    oldPassword.dispose();
+    newPassword.dispose();
+    confirmation.dispose();
+  }
+}
+
 void logOutConfirmDialog() {
   gFFI.dialogManager.show((setState, close, context) {
     submit() {

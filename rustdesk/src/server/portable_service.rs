@@ -57,6 +57,21 @@ const SHMEM_NAME_MAX_LEN: usize = 64;
 const MAX_NACK: usize = 3;
 pub(crate) const PORTABLE_SERVICE_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DXGI_FAIL_TIME: usize = 5;
+const MAX_INITIAL_WOULDBLOCK_TIMES: u32 = 4;
+const INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[inline]
+fn should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+    first_frame_captured: bool,
+    is_gdi: bool,
+    wouldblock_times: u32,
+    elapsed_since_create: Duration,
+) -> bool {
+    !first_frame_captured
+        && !is_gdi
+        && wouldblock_times >= MAX_INITIAL_WOULDBLOCK_TIMES
+        && elapsed_since_create >= INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT
+}
 
 #[inline]
 fn is_valid_portable_service_shmem_name(name: &str) -> bool {
@@ -460,6 +475,8 @@ pub mod server {
         let mut spf = Duration::from_millis(last_timeout_ms as _);
         let mut first_frame_captured = false;
         let mut dxgi_failed_times = 0;
+        let mut capturer_created_at = std::time::Instant::now();
+        let mut initial_wouldblock_times: u32 = 0;
         let mut display_width = 0;
         let mut display_height = 0;
         loop {
@@ -491,6 +508,8 @@ pub mod server {
                             c = {
                                 last_current_display = current_display;
                                 first_frame_captured = false;
+                                capturer_created_at = std::time::Instant::now();
+                                initial_wouldblock_times = 0;
                                 if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                                     dxgi_failed_times = 0;
                                     v.set_gdi();
@@ -563,6 +582,7 @@ pub mod server {
                             utils::increase_counter(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER));
                             first_frame_captured = true;
                             dxgi_failed_times = 0;
+                            initial_wouldblock_times = 0;
                         }
                         Frame::Texture(_) => {
                             // should not happen
@@ -589,6 +609,33 @@ pub mod server {
                             }
                         } else {
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
+                            if !first_frame_captured {
+                                if let Some(cap) = c.as_mut() {
+                                    if !cap.is_gdi() {
+                                        initial_wouldblock_times =
+                                            initial_wouldblock_times.saturating_add(1);
+                                        let elapsed = capturer_created_at.elapsed();
+                                        if should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+                                            first_frame_captured,
+                                            false,
+                                            initial_wouldblock_times,
+                                            elapsed,
+                                        ) {
+                                            let fallback_ok = cap.set_gdi();
+                                            log::info!(
+                                                "Portable service DXGI produced no initial frame after {:?} ({} WouldBlock), fall back to gdi: {}",
+                                                elapsed,
+                                                initial_wouldblock_times,
+                                                fallback_ok,
+                                            );
+                                            initial_wouldblock_times = 0;
+                                            if !fallback_ok {
+                                                capturer_created_at = std::time::Instant::now();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -1507,5 +1554,45 @@ mod tests {
     #[test]
     fn test_is_valid_capture_frame_length_accepts_in_bounds_length() {
         assert!(is_valid_capture_frame_length(ADDR_CAPTURE_FRAME + 16, 16));
+    }
+
+    #[test]
+    fn portable_dxgi_falls_back_to_gdi_after_initial_wouldblock_threshold() {
+        use std::time::Duration;
+        use super::{
+            INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT, MAX_INITIAL_WOULDBLOCK_TIMES,
+            should_fallback_portable_dxgi_to_gdi_on_wouldblock,
+        };
+
+        assert!(!should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+            true,
+            false,
+            MAX_INITIAL_WOULDBLOCK_TIMES,
+            INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT,
+        ));
+        assert!(!should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+            false,
+            true,
+            MAX_INITIAL_WOULDBLOCK_TIMES,
+            INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT,
+        ));
+        assert!(!should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+            false,
+            false,
+            MAX_INITIAL_WOULDBLOCK_TIMES - 1,
+            INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT,
+        ));
+        assert!(!should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+            false,
+            false,
+            MAX_INITIAL_WOULDBLOCK_TIMES,
+            INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT.saturating_sub(Duration::from_millis(1)),
+        ));
+        assert!(should_fallback_portable_dxgi_to_gdi_on_wouldblock(
+            false,
+            false,
+            MAX_INITIAL_WOULDBLOCK_TIMES,
+            INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT,
+        ));
     }
 }

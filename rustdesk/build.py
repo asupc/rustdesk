@@ -877,6 +877,14 @@ def build_flutter_windows(version, features, skip_portable_pack):
     os.chdir('..')
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
+    usbmmidd_src = os.environ.get('UU_USBMMIDD_DIR', '').strip()
+    if not usbmmidd_src and os.path.isdir('usbmmidd_v2'):
+        usbmmidd_src = 'usbmmidd_v2'
+    if usbmmidd_src and os.path.isdir(usbmmidd_src):
+        usbmmidd_dst = os.path.join(flutter_build_dir_2, 'usbmmidd_v2')
+        if os.path.exists(usbmmidd_dst):
+            shutil.rmtree(usbmmidd_dst)
+        shutil.copytree(usbmmidd_src, usbmmidd_dst)
     if skip_portable_pack:
         return
     os.chdir('libs/portable')

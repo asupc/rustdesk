@@ -6,7 +6,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
-import '../../consts.dart';
+import '../../common/widgets/login.dart' show changeAccountPasswordDialog;
 import '../../models/account_sync_model.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
@@ -161,7 +161,12 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
               setModalState(() => errorText = '请输入目标设备的设备 ID');
               return;
             }
-            if (cleanId == normalizeUuPeerId(gFFI.serverModel.serverId.text)) {
+            final myId = normalizeUuPeerId(gFFI.serverModel.serverId.text);
+            final effectiveMyId = myId.isNotEmpty
+                ? myId
+                : normalizeUuPeerId(await bind.mainGetMyId());
+            if (!ctx.mounted) return;
+            if (effectiveMyId.isNotEmpty && cleanId == effectiveMyId) {
               setModalState(() => errorText = '不能远程连接本机');
               return;
             }
@@ -178,7 +183,9 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
                 return;
               }
             } else if (gFFI.accountSyncModel.isLoggedIn) {
-              gFFI.accountSyncModel.syncPeer(cleanId);
+              await gFFI.accountSyncModel.syncPeer(cleanId);
+            } else if (alias.isNotEmpty) {
+              await bind.mainSetPeerAlias(id: cleanId, alias: alias);
             }
             if (!dialogContext.mounted) return;
             Navigator.of(dialogContext).pop();
@@ -332,13 +339,32 @@ class UuDesktopLeftRail extends StatefulWidget {
 
 class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
   bool _showPassword = false;
+  String _lastSyncedLocalId = '';
 
   @override
   void initState() {
     super.initState();
+    _lastSyncedLocalId = normalizeUuPeerId(gFFI.serverModel.serverId.text);
+    gFFI.serverModel.serverId.addListener(_onLocalIdUpdated);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.accountSyncModel.restoreSession();
     });
+  }
+
+  void _onLocalIdUpdated() {
+    final myId = normalizeUuPeerId(gFFI.serverModel.serverId.text);
+    if (myId.isNotEmpty &&
+        myId != _lastSyncedLocalId &&
+        gFFI.accountSyncModel.isLoggedIn) {
+      _lastSyncedLocalId = myId;
+      gFFI.accountSyncModel.syncCurrentDevice();
+    }
+  }
+
+  @override
+  void dispose() {
+    gFFI.serverModel.serverId.removeListener(_onLocalIdUpdated);
+    super.dispose();
   }
 
   @override
@@ -699,6 +725,11 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                     ],
                   ),
                   const SizedBox(height: 12),
+                  TextButton.icon(
+                    onPressed: changeAccountPasswordDialog,
+                    icon: const Icon(Icons.lock_outline, size: 16),
+                    label: const Text('修改登录密码'),
+                  ),
                   Row(
                     children: [
                       Expanded(
@@ -707,8 +738,8 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                           onTap: isSyncing
                               ? null
                               : () async {
-                                  await sync.syncCurrentDevice();
-                                  showToast('已同步账号设备列表');
+                                  final err = await sync.syncCurrentDevice();
+                                  showToast(err ?? '已同步账号设备列表');
                                 },
                           child: Container(
                             padding: const EdgeInsets.symmetric(vertical: 7),
@@ -794,10 +825,12 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                             value: sync.allowSameAccountPasswordless.value,
                             activeColor: p.blue,
                             onChanged: (val) async {
-                              await sync.setAllowSameAccountPasswordless(val);
-                              showToast(val
-                                  ? '已开启同账号免密远程登录本机'
-                                  : '已关闭同账号免密远程登录本机');
+                              final err =
+                                  await sync.setAllowSameAccountPasswordless(val);
+                              showToast(err ??
+                                  (val
+                                      ? '已开启同账号免密远程登录本机'
+                                      : '已关闭同账号免密远程登录本机'));
                             },
                           ),
                         ),
@@ -1212,10 +1245,11 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
                   borderRadius: BorderRadius.circular(8),
                   onTap: () async {
                     bind.mainLoadRecentPeers();
+                    String? err;
                     if (loggedIn) {
-                      await sync.refreshDevices();
+                      err = await sync.refreshDevices();
                     }
-                    showToast('设备列表与状态已刷新');
+                    showToast(err ?? '设备列表与状态已刷新');
                   },
                   child: Padding(
                     padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),

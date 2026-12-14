@@ -286,6 +286,8 @@ class _ConnectionPageState extends State<ConnectionPage>
   @override
   void onWindowClose() {
     super.onWindowClose();
+    // Hiding the main window keeps the portable capture service in use.
+    if (isWindows && closeMainWindowToTray) return;
     bind.mainOnMainWindowClose();
   }
 

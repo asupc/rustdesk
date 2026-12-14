@@ -5,6 +5,8 @@ use crate::ipc::Data;
 use hbb_common::tokio;
 use hbb_common::{allow_err, log};
 use base::config::keys;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::time::Duration;
@@ -112,6 +114,8 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let tray_channel = TrayEvent::receiver();
     #[cfg(windows)]
     let (ipc_sender, ipc_receiver) = std::sync::mpsc::channel::<Data>();
+    #[cfg(windows)]
+    let should_exit = Arc::new(AtomicBool::new(false));
 
     let open_func = move || {
         if cfg!(not(feature = "flutter")) {
@@ -140,9 +144,12 @@ fn make_tray() -> hbb_common::ResultType<()> {
     };
 
     #[cfg(windows)]
-    std::thread::spawn(move || {
-        start_query_session_count(ipc_sender.clone());
-    });
+    {
+        let should_exit = should_exit.clone();
+        std::thread::spawn(move || {
+            start_query_session_count(ipc_sender.clone(), is_service_mode, should_exit);
+        });
+    }
     #[cfg(windows)]
     let mut last_click = std::time::Instant::now();
     #[cfg(target_os = "macos")]
@@ -278,6 +285,16 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         #[cfg(windows)]
+        if should_exit.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = _tray_icon.lock() {
+                if let Some(t) = guard.as_mut() {
+                    let _ = t.set_visible(false);
+                }
+            }
+            *control_flow = ControlFlow::Exit;
+        }
+
+        #[cfg(windows)]
         if let Ok(data) = ipc_receiver.try_recv() {
             match data {
                 Data::ControlledSessionCount(count) => {
@@ -293,12 +310,31 @@ fn make_tray() -> hbb_common::ResultType<()> {
     });
 }
 
+#[cfg(any(windows, test))]
+fn should_exit_portable_tray(
+    connected_once: bool,
+    consecutive_failures: u32,
+    is_service_mode: bool,
+) -> bool {
+    if is_service_mode {
+        return false;
+    }
+    (connected_once && consecutive_failures >= 2) || consecutive_failures >= 10
+}
+
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
-async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
+async fn start_query_session_count(
+    sender: std::sync::mpsc::Sender<Data>,
+    is_service_mode: bool,
+    should_exit: Arc<AtomicBool>,
+) {
     let mut last_count = 0;
+    let mut connected_once = false;
+    let mut consecutive_failures: u32 = 0;
     loop {
         if let Ok(mut c) = crate::ipc::connect(1000, "").await {
+            connected_once = true;
             let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
             loop {
                 tokio::select! {
@@ -315,6 +351,7 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
                                     sender.send(Data::ControlledSessionCount(count)).ok();
                                 }
                             }
+                            Ok(None) => break,
                             _ => {}
                         }
                     }
@@ -324,6 +361,13 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
                     }
                 }
             }
+            consecutive_failures = 1;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
+        if should_exit_portable_tray(connected_once, consecutive_failures, is_service_mode) {
+            should_exit.store(true, Ordering::Relaxed);
+            return;
         }
         hbb_common::sleep(1.).await;
     }
@@ -346,4 +390,19 @@ fn load_icon_from_asset() -> Option<image::DynamicImage> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod uu_tray_tests {
+    use super::should_exit_portable_tray;
+
+    #[test]
+    fn portable_tray_exits_after_host_disconnects_but_service_tray_stays() {
+        assert!(!should_exit_portable_tray(true, 10, true));
+        assert!(!should_exit_portable_tray(false, 20, true));
+        assert!(!should_exit_portable_tray(true, 1, false));
+        assert!(should_exit_portable_tray(true, 2, false));
+        assert!(!should_exit_portable_tray(false, 2, false));
+        assert!(should_exit_portable_tray(false, 10, false));
+    }
 }

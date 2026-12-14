@@ -763,6 +763,16 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   }
                 },
               ),
+              SettingsTile(
+                title: const Text('修改登录密码'),
+                leading: const Icon(Icons.lock_outline),
+                onPressed: (context) async {
+                  if (gFFI.userModel.userName.value.isEmpty) await loginDialog();
+                  if (gFFI.userModel.userName.value.isNotEmpty) {
+                    await changeAccountPasswordDialog();
+                  }
+                },
+              ),
             ],
           ),
         SettingsSection(title: Text(translate("Settings")), tiles: [

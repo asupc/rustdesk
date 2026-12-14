@@ -444,11 +444,12 @@ class _DesktopTabState extends State<DesktopTab>
   @override
   void onWindowClose() async {
     mainWindowClose() async {
-      final closeToTray =
-          isWeb || bind.mainGetLocalOption(key: kOptionCloseToTray) != 'N';
-      if (closeToTray) {
+      if (closeMainWindowToTray) {
         await windowManager.hide();
       } else {
+        if (isWindows) {
+          await bind.mainOnMainWindowClose();
+        }
         await windowManager.setPreventClose(false);
         await windowManager.destroy();
         exit(0);

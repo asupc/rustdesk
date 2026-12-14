@@ -189,12 +189,13 @@ customImageQualitySetting() {
           ? null
           : (v) {
               bind.mainSetUserDefaultOption(
-                  key: qualityKey, value: v.toString());
+                  key: qualityKey, value: v.round().toString());
             },
       setFps: isFpsFixed
           ? null
           : (v) {
-              bind.mainSetUserDefaultOption(key: fpsKey, value: v.toString());
+              bind.mainSetUserDefaultOption(
+                  key: fpsKey, value: v.round().toString());
             },
       showFps: true,
       showMoreQuality: true);

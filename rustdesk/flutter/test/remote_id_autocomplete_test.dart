@@ -4,7 +4,6 @@ import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
-import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -18,6 +17,8 @@ class _OutgoingClient extends Fake implements RustdeskImpl {
   bool isDisableGroupPanel({dynamic hint}) => true;
   @override
   bool mainIsOptionFixed({required String key, dynamic hint}) => false;
+  @override
+  String mainGetBuildinOption({required String key, dynamic hint}) => '';
   @override
   String mainGetLocalOption({required String key, dynamic hint}) => '';
   @override
@@ -36,12 +37,18 @@ class _OutgoingClient extends Fake implements RustdeskImpl {
   Future<void> mainLoadRecentPeers({dynamic hint}) async {}
   @override
   Future<void> mainLoadLanPeers({dynamic hint}) async {}
+  @override
+  Future<void> queryOnlines({required List<String> ids, dynamic hint}) async {}
 }
 
 void main() {
   testWidgets('refreshing recent peers keeps the remote ID caret',
       (tester) async {
     isTest = true;
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     platformFFI.setBindingForTesting(_OutgoingClient());
     await initGlobalFFI();
     await tester.pumpWidget(MaterialApp(
@@ -51,9 +58,7 @@ void main() {
         child: const Scaffold(body: ConnectionPage()),
       ),
     ));
-    final field = find.descendant(
-        of: find.byType(RawAutocomplete<Peer>),
-        matching: find.byType(TextField));
+    final field = find.byType(TextField);
     await tester.showKeyboard(field);
     await tester.pumpAndSettle();
     await tester.enterText(field, 'lhb');
@@ -62,5 +67,6 @@ void main() {
 
     expect(tester.widget<TextField>(field).controller!.selection,
         const TextSelection.collapsed(offset: 3));
+    await tester.pumpWidget(const SizedBox());
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }

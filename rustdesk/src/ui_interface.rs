@@ -1367,6 +1367,11 @@ pub fn set_user_default_option(key: String, value: String) {
 #[cfg(feature = "flutter")]
 pub fn get_user_default_option(key: String) -> String {
     use hbb_common::config::UserDefaultConfig;
+    if key == keys::OPTION_CUSTOM_FPS {
+        if let Some(fps) = crate::client::read_user_default_custom_fps() {
+            return fps.to_string();
+        }
+    }
     UserDefaultConfig::load().get(&key)
 }
 

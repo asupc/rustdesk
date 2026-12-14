@@ -170,13 +170,18 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
     }
     #[cfg(windows)]
+    let already_elevated = crate::platform::is_elevated(None).unwrap_or(false);
+    #[cfg(windows)]
     {
-        _is_quick_support |= !crate::platform::is_installed()
-            && !_is_autostart
-            && args.is_empty()
-            && (is_quick_support_exe(&arg_exe)
-                || config::LocalConfig::get_option("pre-elevate-service") == "Y"
-                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));
+        _is_quick_support |= should_enable_portable_quick_support(
+            crate::platform::is_installed(),
+            _is_autostart,
+            args.is_empty(),
+            is_quick_support_exe(&arg_exe),
+            config::LocalConfig::get_option("pre-elevate-service") == "Y",
+            click_setup,
+            already_elevated,
+        );
         crate::portable_service::client::set_quick_support(_is_quick_support);
     }
     let mut log_name = "".to_owned();
@@ -203,13 +208,15 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
 
     #[cfg(windows)]
-    if !crate::platform::is_installed()
-        && args.is_empty()
-        && !_is_autostart
-        && _is_quick_support
-        && !_is_elevate
-        && !_is_run_as_system
-    {
+    if should_start_portable_service_on_launch(
+        crate::platform::is_installed(),
+        args.is_empty(),
+        _is_autostart,
+        _is_quick_support,
+        _is_elevate,
+        _is_run_as_system,
+        already_elevated,
+    ) {
         use crate::portable_service::client;
         if let Err(e) = client::start_portable_service(client::StartPara::Direct) {
             log::error!("Failed to start portable service: {:?}", e);
@@ -930,4 +937,89 @@ fn parse_silent_install_args(args: &[String]) -> (Option<bool>, bool) {
 fn is_quick_support_exe(exe: &str) -> bool {
     let exe = exe.to_lowercase();
     exe.contains("-qs-") || exe.contains("-qs.exe") || exe.contains("_qs.exe")
+}
+
+#[cfg(windows)]
+#[inline]
+fn should_enable_portable_quick_support(
+    is_installed: bool,
+    is_autostart: bool,
+    args_empty: bool,
+    is_qs_exe: bool,
+    pre_elevate_service: bool,
+    click_setup: bool,
+    already_elevated: bool,
+) -> bool {
+    if is_installed || !args_empty {
+        return false;
+    }
+    if is_autostart {
+        return !click_setup && already_elevated;
+    }
+    is_qs_exe || pre_elevate_service || (!click_setup && already_elevated)
+}
+
+#[cfg(windows)]
+#[inline]
+fn should_start_portable_service_on_launch(
+    is_installed: bool,
+    args_empty: bool,
+    is_autostart: bool,
+    is_quick_support: bool,
+    is_elevate: bool,
+    is_run_as_system: bool,
+    already_elevated: bool,
+) -> bool {
+    !is_installed
+        && args_empty
+        && is_quick_support
+        && !is_elevate
+        && !is_run_as_system
+        && (!is_autostart || already_elevated)
+}
+
+#[cfg(all(test, windows))]
+mod uu_core_main_tests {
+    use super::{should_enable_portable_quick_support, should_start_portable_service_on_launch};
+
+    #[test]
+    fn autostart_starts_portable_service_only_when_already_elevated() {
+        // Non-elevated --autostart must never pre-elevate (avoids UAC prompt at login).
+        assert!(!should_enable_portable_quick_support(
+            false, true, true, true, true, false, false
+        ));
+        assert!(!should_start_portable_service_on_launch(
+            false, true, true, true, false, false, false
+        ));
+
+        // Already-elevated --autostart requires no UAC prompt, so portable service starts cleanly.
+        assert!(should_enable_portable_quick_support(
+            false, true, true, false, false, false, true
+        ));
+        assert!(should_start_portable_service_on_launch(
+            false, true, true, true, false, false, true
+        ));
+
+        // Normal non-autostart behavior preserved.
+        assert!(should_enable_portable_quick_support(
+            false, false, true, false, false, false, true
+        ));
+        assert!(should_start_portable_service_on_launch(
+            false, true, false, true, false, false, false
+        ));
+
+        // Installed / non-empty args / helper flags stay disabled.
+        assert!(!should_enable_portable_quick_support(
+            true, true, true, true, true, false, true
+        ));
+        assert!(!should_enable_portable_quick_support(
+            false, true, false, true, true, false, true
+        ));
+        assert!(!should_start_portable_service_on_launch(
+            false, true, true, true, true, false, true
+        ));
+        assert!(!should_start_portable_service_on_launch(
+            false, true, true, true, false, true, true
+        ));
+    }
 }

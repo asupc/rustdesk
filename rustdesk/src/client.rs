@@ -47,7 +47,8 @@ use hbb_common::{
     bail,
     config::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
+        UserDefaultConfig, CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT,
+        RENDEZVOUS_SERVERS,
     },
     futures::future::{select_ok, BoxFuture, FutureExt},
     get_version_number, log,
@@ -117,6 +118,148 @@ const MAX_DECODE_FAIL_COUNTER: usize = 3;
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
 pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
 pub const SAME_ACCOUNT_TICKET_PREFIX: &str = "__uu_same_account__:";
+
+pub(crate) fn is_same_account_ticket(password: &str) -> bool {
+    password.starts_with(SAME_ACCOUNT_TICKET_PREFIX)
+}
+
+pub(crate) fn strip_peer_server_suffix(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    match clean.split_once('@') {
+        Some((id, _)) => id.to_owned(),
+        None => clean,
+    }
+}
+
+pub(crate) fn resolve_account_api_base_from(api_server: &str, custom_rendezvous: &str) -> String {
+    let api_server = api_server.trim();
+    let custom_rendezvous = custom_rendezvous.trim();
+    if api_server.is_empty() && custom_rendezvous.is_empty() {
+        return String::new();
+    }
+    let mut api_base = if !api_server.is_empty() {
+        crate::get_api_server(api_server.to_owned(), custom_rendezvous.to_owned())
+    } else {
+        String::new()
+    };
+    if api_base.trim().is_empty() && !custom_rendezvous.is_empty() {
+        let authority = custom_rendezvous
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let formatted_host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']')
+                .next()
+                .map(|h| format!("[{}]", h.trim()))
+                .unwrap_or_default()
+        } else if authority.matches(':').count() > 1 {
+            format!("[{}]", authority)
+        } else {
+            authority.split(':').next().unwrap_or("").trim().to_owned()
+        };
+        if !formatted_host.is_empty() {
+            api_base = format!("http://{}:21114", formatted_host);
+        }
+    }
+    let trimmed = api_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        format!("http://{}", trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn resolve_account_api_base() -> String {
+    resolve_account_api_base_from(
+        &Config::get_option("api-server"),
+        &Config::get_option("custom-rendezvous-server"),
+    )
+}
+
+pub(crate) async fn request_same_account_ticket(target_peer_id: &str) -> Option<String> {
+    let access_token = LocalConfig::get_option("access_token");
+    let access_token = access_token.trim();
+    if access_token.is_empty() {
+        return None;
+    }
+    let target = strip_peer_server_suffix(target_peer_id);
+    if target.is_empty() {
+        return None;
+    }
+    let api_base = resolve_account_api_base();
+    if api_base.is_empty() {
+        return None;
+    }
+    let url = format!("{}/api/account/same-account-ticket", api_base);
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("Failed to build HTTP client for same-account ticket: {}", e);
+            return None;
+        }
+    };
+    let payload = serde_json::json!({
+        "target_peer_id": target,
+        "requester_peer_id": strip_peer_server_suffix(&Config::get_id()),
+    });
+    match client
+        .post(&url)
+        .bearer_auth(access_token)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+            Ok(body) => body
+                .get("ticket")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
+            Err(_) => None,
+        },
+        Ok(resp) => {
+            log::info!(
+                "Same-account ticket refresh rejected with status {}",
+                resp.status()
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!("Failed to refresh same-account ticket: {}", e);
+            None
+        }
+    }
+}
+
+pub(crate) fn parse_custom_fps(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: f64 = trimmed.parse().ok()?;
+    if !value.is_finite() || value < 1.0 || value > (i32::MAX as f64) {
+        return None;
+    }
+    Some(value.round() as i32)
+}
+
+pub(crate) fn read_user_default_custom_fps() -> Option<i32> {
+    let val = serde_json::to_value(UserDefaultConfig::load()).ok()?;
+    let raw = val
+        .get("options")
+        .and_then(|opts| opts.get(keys::OPTION_CUSTOM_FPS))
+        .and_then(|v| v.as_str())?;
+    parse_custom_fps(raw).filter(|fps| (5..=144).contains(fps))
+}
 pub const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
 pub const REQUIRE_2FA: &'static str = "2FA Required";
 pub const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
@@ -1127,10 +1270,22 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        let dial_relay_server = Self::resolve_effective_relay_server(
+                            &rr.relay_server,
+                            &Config::get_option("relay-server"),
+                            &rendezvous_server,
+                        );
+                        if dial_relay_server != rr.relay_server.trim() {
+                            log::info!(
+                                "Overriding non-global peer relay server {} with {}",
+                                rr.relay_server,
+                                dial_relay_server
+                            );
+                        }
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
-                            rr.relay_server,
+                            dial_relay_server,
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
@@ -1849,7 +2004,98 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        let dial_relay_server = Self::resolve_effective_relay_server(
+            &relay_server,
+            &Config::get_option("relay-server"),
+            rendezvous_server,
+        );
+        if dial_relay_server != relay_server.trim() {
+            log::info!(
+                "Overriding non-global request_relay server {} with {}",
+                relay_server,
+                dial_relay_server
+            );
+        }
+        Self::create_relay(peer, uuid, dial_relay_server, key, conn_type, ipv4).await
+    }
+
+    fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                if segs[..6] == [0, 0, 0, 0, 0, 0xffff] {
+                    let mapped = std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    );
+                    return Self::is_non_global_ip(std::net::IpAddr::V4(mapped));
+                }
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+
+    fn extract_host_from_addr(addr: &str) -> &str {
+        let mut s = addr.trim();
+        for scheme in ["wss://", "ws://", "https://", "http://"] {
+            if let Some(rest) = s.strip_prefix(scheme) {
+                s = rest;
+                break;
+            }
+        }
+        if let Some((host_port, _)) = s.split_once('/') {
+            s = host_port;
+        }
+        if let Some(rest) = s.strip_prefix('[') {
+            if let Some((host, _)) = rest.split_once(']') {
+                return host;
+            }
+        }
+        if let Some((host, port)) = s.rsplit_once(':') {
+            if !host.contains(':') && port.parse::<u16>().is_ok() {
+                return host;
+            }
+        }
+        s
+    }
+
+    fn is_non_global_ip_host(addr: &str) -> bool {
+        Self::extract_host_from_addr(addr)
+            .parse::<std::net::IpAddr>()
+            .map(Self::is_non_global_ip)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn resolve_effective_relay_server(
+        reported_relay: &str,
+        configured_relay: &str,
+        rendezvous_server: &str,
+    ) -> String {
+        let reported = reported_relay.trim();
+        if !reported.is_empty() && !Self::is_non_global_ip_host(reported) {
+            return reported.to_owned();
+        }
+        let configured = configured_relay.trim();
+        if !configured.is_empty() && !Self::is_non_global_ip_host(configured) {
+            return configured.to_owned();
+        }
+        let rendezvous = rendezvous_server.trim();
+        if !rendezvous.is_empty() && !Self::is_non_global_ip_host(rendezvous) {
+            return crate::increase_port(rendezvous, 1);
+        }
+        reported.to_owned()
     }
 
     /// Create a relay connection to the server.
@@ -2961,7 +3207,16 @@ impl LoginConfigHandler {
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
-        let config = self.load_config();
+        let mut config = self.load_config();
+        let has_peer_file =
+            !PeerConfig::get_vec_id_modified_time_path(&Some(vec![self.id.clone()])).is_empty();
+        if !has_peer_file || !config.options.contains_key(keys::OPTION_CUSTOM_FPS) {
+            if let Some(default_fps) = read_user_default_custom_fps() {
+                config
+                    .options
+                    .insert(keys::OPTION_CUSTOM_FPS.to_owned(), default_fps.to_string());
+            }
+        }
         self.remember = !config.password.is_empty();
         self.config = config;
 
@@ -3401,7 +3656,7 @@ impl LoginConfigHandler {
             msg.custom_image_quality = quality << 8;
         }
         if let Some(custom_fps) = self.options.get("custom-fps") {
-            let mut custom_fps: i32 = custom_fps.parse().unwrap_or(30);
+            let mut custom_fps: i32 = parse_custom_fps(custom_fps).unwrap_or(30);
             if custom_fps < 1 {
                 custom_fps = 1;
             }
@@ -5999,5 +6254,82 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+}
+
+#[cfg(test)]
+mod uu_client_tests {
+    use super::*;
+
+    #[test]
+    fn parse_custom_fps_accepts_integers_and_floats_and_rejects_invalid() {
+        assert_eq!(parse_custom_fps("144"), Some(144));
+        assert_eq!(parse_custom_fps("144.0"), Some(144));
+        assert_eq!(parse_custom_fps(" 90.4 "), Some(90));
+        assert_eq!(parse_custom_fps("0"), None);
+        assert_eq!(parse_custom_fps("-10"), None);
+        assert_eq!(parse_custom_fps("abc"), None);
+        assert_eq!(parse_custom_fps(""), None);
+    }
+
+    #[test]
+    fn resolve_account_api_base_handles_explicit_and_ipv6_hosts() {
+        assert_eq!(resolve_account_api_base_from("", ""), "");
+        assert_eq!(
+            resolve_account_api_base_from("https://api.example.com/", "ignored"),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "rustdesk.678120.cn:21116"),
+            "http://rustdesk.678120.cn:21114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "2001:db8::1"),
+            "http://[2001:db8::1]:21114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "[2001:db8::1]:21116"),
+            "http://[2001:db8::1]:21114"
+        );
+    }
+
+    #[test]
+    fn resolve_effective_relay_server_rewrites_private_ip_only_for_external_clients() {
+        assert_eq!(
+            Client::resolve_effective_relay_server(
+                "192.168.1.71",
+                "rustdesk.678120.cn",
+                "rustdesk.678120.cn:21116"
+            ),
+            "rustdesk.678120.cn"
+        );
+        assert_eq!(
+            Client::resolve_effective_relay_server("192.168.1.71:21117", "", "rustdesk.678120.cn:21116"),
+            "rustdesk.678120.cn:21117"
+        );
+        assert_eq!(
+            Client::resolve_effective_relay_server(
+                "rustdesk.678120.cn",
+                "rustdesk.678120.cn",
+                "rustdesk.678120.cn:21116"
+            ),
+            "rustdesk.678120.cn"
+        );
+        assert_eq!(
+            Client::resolve_effective_relay_server("192.168.1.71", "192.168.1.71", "192.168.1.71:21116"),
+            "192.168.1.71"
+        );
+        assert_eq!(
+            Client::resolve_effective_relay_server("192.168.1.71", "", "192.168.1.71:21116"),
+            "192.168.1.71"
+        );
+        assert_eq!(
+            Client::resolve_effective_relay_server(
+                "[fd00::1]:21117",
+                "rustdesk.678120.cn",
+                "rustdesk.678120.cn:21116"
+            ),
+            "rustdesk.678120.cn"
+        );
     }
 }

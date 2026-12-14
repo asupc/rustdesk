@@ -2686,37 +2686,7 @@ impl Connection<'_> {
         if access_token.is_empty() {
             return false;
         }
-        let mut api_base = crate::get_api_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-        );
-        if api_base.trim().is_empty() {
-            let custom = Config::get_option("custom-rendezvous-server");
-            let custom = custom.trim();
-            if !custom.is_empty() {
-                let authority = custom
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://")
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                let formatted_host = if let Some(rest) = authority.strip_prefix('[') {
-                    rest.split(']')
-                        .next()
-                        .map(|h| format!("[{}]", h.trim()))
-                        .unwrap_or_default()
-                } else if authority.matches(':').count() > 1 {
-                    format!("[{}]", authority)
-                } else {
-                    authority.split(':').next().unwrap_or("").trim().to_owned()
-                };
-                if !formatted_host.is_empty() {
-                    api_base = format!("http://{}:21114", formatted_host);
-                }
-            }
-        }
-        let api_base = api_base.trim().trim_end_matches('/');
+        let api_base = crate::client::resolve_account_api_base();
         if api_base.is_empty() {
             return false;
         }

@@ -1013,14 +1013,24 @@ pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
     try_get_displays_(true)
 }
 
+#[cfg(windows)]
+#[inline]
+fn can_manage_headless_virtual_display(
+    is_installed: bool,
+    is_elevated: bool,
+    is_root: bool,
+    driver_already_installed: bool,
+    is_supported: bool,
+) -> bool {
+    (is_installed || is_elevated || is_root || driver_already_installed) && is_supported
+}
+
 #[inline]
 #[cfg(windows)]
 pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
     let mut displays = Display::all()?;
 
-    // Do not add virtual display if the platform is not installed or the virtual display is not supported.
-    if !crate::platform::is_installed() || !virtual_display_manager::is_virtual_display_supported()
-    {
+    if !virtual_display_manager::is_virtual_display_supported() {
         return Ok(displays);
     }
 
@@ -1049,13 +1059,53 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
     //     return Ok(displays);
     // }
 
-    let no_displays_v = no_displays(&displays);
-    if no_displays_v {
-        log::debug!("no displays, create virtual display");
-        if let Err(e) = virtual_display_manager::plug_in_headless() {
-            log::error!("plug in headless failed {}", e);
-        } else {
+    if !no_displays(&displays) {
+        return Ok(displays);
+    }
+
+    let is_installed = crate::platform::is_installed();
+    let is_elevated = crate::platform::is_elevated(None).unwrap_or(false);
+    let is_root = crate::platform::is_root();
+    let driver_already_installed = if is_installed || is_elevated || is_root {
+        false
+    } else {
+        virtual_display_manager::is_amyuni_driver_installed()
+    };
+    if !can_manage_headless_virtual_display(
+        is_installed,
+        is_elevated,
+        is_root,
+        driver_already_installed,
+        true,
+    ) {
+        log::warn!(
+            "Headless virtual display skipped: run as administrator once to install the virtual display driver."
+        );
+        return Ok(displays);
+    }
+
+    log::debug!("no displays, create virtual display");
+    if let Err(e) = virtual_display_manager::plug_in_headless() {
+        log::error!("plug in headless failed {}", e);
+    } else {
+        displays = Display::all()?;
+        for _ in 0..10 {
+            if !no_displays(&displays) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
             displays = Display::all()?;
+        }
+        if !displays.is_empty()
+            && !is_installed
+            && (is_elevated || is_root)
+            && !crate::portable_service::client::running()
+        {
+            if let Err(e) = crate::portable_service::client::start_portable_service(
+                crate::portable_service::client::StartPara::Direct,
+            ) {
+                log::debug!("Deferred portable service start skipped/failed: {e}");
+            }
         }
     }
     Ok(displays)
@@ -1209,5 +1259,32 @@ mod wayland_layout_tests {
         l.observe(&rotated);
         l.reset_baseline(rotated.clone());
         assert!(!l.edge(&rotated, false, 0));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod uu_headless_display_tests {
+    use super::can_manage_headless_virtual_display;
+
+    #[test]
+    fn headless_virtual_display_allowed_when_installed_or_elevated() {
+        assert!(!can_manage_headless_virtual_display(
+            false, false, false, false, true
+        ));
+        assert!(!can_manage_headless_virtual_display(
+            true, true, true, true, false
+        ));
+        assert!(can_manage_headless_virtual_display(
+            true, false, false, false, true
+        ));
+        assert!(can_manage_headless_virtual_display(
+            false, true, false, false, true
+        ));
+        assert!(can_manage_headless_virtual_display(
+            false, false, true, false, true
+        ));
+        assert!(can_manage_headless_virtual_display(
+            false, false, false, true, true
+        ));
     }
 }

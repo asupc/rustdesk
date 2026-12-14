@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/uu_desktop_home.dart';
 import 'package:flutter_hbb/desktop/widgets/uu_design.dart';
@@ -11,10 +13,13 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
+  final userDefaultOptions = <String, String>{};
   final requests = <Map<String, dynamic>>[];
   List<String> queriedIds = [];
   String deviceName = 'Office PC';
   bool rejectRename = false;
+  bool rejectSync = false;
+  int passwordStatus = 200;
   Map<String, dynamic> response = {};
 
   @override
@@ -34,6 +39,16 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   Future<String> mainGetOption({required String key, dynamic hint}) async => '';
+  @override
+  String mainGetUserDefaultOption({required String key, dynamic hint}) =>
+      userDefaultOptions[key] ?? '';
+  @override
+  Future<void> mainSetUserDefaultOption(
+      {required String key, required String value, dynamic hint}) async {
+    userDefaultOptions[key] = value;
+  }
+  @override
+  bool mainIsOptionFixed({required String key, dynamic hint}) => false;
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
   @override
@@ -68,11 +83,17 @@ class _Binding extends Fake implements RustdeskImpl {
     });
     var status = 200;
     Map<String, dynamic> data;
-    if (Uri.parse(url).path == '/api/login') {
+    final path = Uri.parse(url).path;
+    if (path == '/api/login') {
       data = {
         'access_token': 'account-api-token',
         'user': {'name': 'test-user'}
       };
+    } else if (path == '/api/account/password') {
+      status = passwordStatus;
+      data = status == 200 ? {'ok': true} : {'error': 'Incorrect old password'};
+    } else if (path == '/api/account/same-account-ticket') {
+      data = {'ticket': 'fresh-jwt-ticket', 'expires_in': 60};
     } else if (method == 'put') {
       if (rejectRename) {
         status = 500;
@@ -81,6 +102,11 @@ class _Binding extends Fake implements RustdeskImpl {
         deviceName = jsonDecode(body!)['device_name'];
         data = {'status': 'ok'};
       }
+    } else if (rejectSync &&
+        (path == '/api/account/devices/sync' ||
+            path == '/api/account/devices')) {
+      status = 500;
+      data = {'error': 'Sync failed'};
     } else {
       data = {
         'devices': [
@@ -106,12 +132,73 @@ void main() {
   });
   setUp(() {
     binding.options.clear();
+    binding.userDefaultOptions.clear();
     binding.requests.clear();
     binding.queriedIds = [];
     binding.rejectRename = false;
+    binding.rejectSync = false;
+    binding.passwordStatus = 200;
     binding.deviceName = 'Office PC';
     gFFI.accountSyncModel.username.value = '';
     gFFI.accountSyncModel.devices.clear();
+  });
+
+  test('password change sends exact passwords and clears the local session', () async {
+    final model = gFFI.accountSyncModel;
+    await model.login('test-user', 'old password');
+    binding.requests.clear();
+    expect(await model.changePassword('old password', ' new password '), isNull);
+    expect(binding.requests.single, {
+      'method': 'post',
+      'path': '/api/account/password',
+      'body': {'old_password': 'old password', 'new_password': ' new password '},
+    });
+    expect(binding.options['access_token'], isEmpty);
+    expect(binding.options['uu-account-token'], isEmpty);
+    expect(binding.options['user_info'], isEmpty);
+    expect(model.username.value, isEmpty);
+    expect(model.devices, isEmpty);
+    expect(gFFI.userModel.userName.value, isEmpty);
+  });
+
+  test('wrong old password keeps the session, expired token clears it', () async {
+    final model = gFFI.accountSyncModel;
+    await model.login('test-user', 'old password');
+    binding.passwordStatus = 400;
+    expect(await model.changePassword('wrong', 'new password'), 'Incorrect old password');
+    expect(binding.options['access_token'], 'account-api-token');
+    expect(model.username.value, 'test-user');
+    binding.passwordStatus = 401;
+    expect(await model.changePassword('old password', 'new password'), '登录已过期，请重新登录');
+    expect(binding.options['access_token'], isEmpty);
+    expect(model.username.value, isEmpty);
+  });
+
+  test('password change requires a logged in account', () async {
+    expect(await gFFI.accountSyncModel.changePassword('old', 'new password'), '请先登录账号');
+    expect(binding.requests, isEmpty);
+  });
+
+  testWidgets('password form validates confirmation before sending a request', (tester) async {
+    await tester.pumpWidget(MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
+    final dialog = changeAccountPasswordDialog();
+    addTearDown(gFFI.dialogManager.dismissAll);
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextField);
+    expect(fields, findsNWidgets(3));
+    for (final field in tester.widgetList<TextField>(fields)) {
+      expect(field.obscureText, isTrue);
+    }
+    await tester.enterText(fields.at(0), 'old password');
+    await tester.enterText(fields.at(1), 'new password');
+    await tester.enterText(fields.at(2), 'different password');
+    await tester.tap(find.text('修改密码'));
+    await tester.pumpAndSettle();
+    expect(find.text('两次输入的新密码不一致'), findsOneWidget);
+    expect(binding.requests, isEmpty);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await dialog;
   });
 
   test('account login and remark save use the account API', () async {
@@ -194,6 +281,43 @@ void main() {
     await gFFI.accountSyncModel.connectToDevice(context, '123 456 789');
     expect(binding.requests, isEmpty);
     expect(find.text('Remote PC'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('same-account ticket bypasses stale cache and skips self', () async {
+    binding.options['access_token'] = 'account-api-token';
+    final model = gFFI.accountSyncModel;
+    model.username.value = 'test-user';
+    expect(model.devices, isEmpty);
+
+    expect(await model.requestSameAccountTicket('123 456 789'), isNull);
+    expect(binding.requests, isEmpty);
+
+    expect(
+        await model.requestSameAccountTicket('987 654 321'), 'fresh-jwt-ticket');
+    expect(binding.requests.single['path'], '/api/account/same-account-ticket');
+  });
+
+  test('syncCurrentDevice and refreshDevices return errors instead of hiding them',
+      () async {
+    binding.options['access_token'] = 'account-api-token';
+    binding.rejectSync = true;
+    final model = gFFI.accountSyncModel;
+    model.username.value = 'test-user';
+
+    expect(await model.syncCurrentDevice(), 'Sync failed');
+    expect(await model.refreshDevices(), 'Sync failed');
+  });
+
+  testWidgets('144 FPS preset saves integer string without trailing decimal',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: customImageQualitySetting())),
+    );
+    await tester.tap(find.text('144 FPS'));
+    await tester.pump(const Duration(milliseconds: 1100));
+
+    expect(binding.userDefaultOptions['custom-fps'], '144');
     await tester.pumpWidget(const SizedBox());
   });
 }
