@@ -15,6 +15,10 @@ pub fn is_amyuni_idd() -> bool {
     IDD_IMPL == IDD_IMPL_AMYUNI
 }
 
+pub fn is_amyuni_driver_installed() -> bool {
+    is_amyuni_idd() && amyuni_idd::is_driver_installed()
+}
+
 pub fn get_cur_device_string() -> &'static str {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => RUSTDESK_IDD_DEVICE_STRING,
@@ -494,16 +498,18 @@ pub mod amyuni_idd {
         Ok(())
     }
 
+    pub fn is_driver_installed() -> bool {
+        windows::get_display_drivers()
+            .iter()
+            .any(|(s, c)| s == super::AMYUNI_IDD_DEVICE_STRING && *c == 0)
+    }
+
     // If the driver is installed by "deviceinstaller64.exe", the driver will be installed asynchronously.
     // The caller must wait some time before using the driver.
     // Returns whether this call started driver installation.
     fn check_install_driver(is_async: &mut bool) -> ResultType<bool> {
         let _l = LOCK.lock().unwrap();
-        let drivers = windows::get_display_drivers();
-        if drivers
-            .iter()
-            .any(|(s, c)| s == super::AMYUNI_IDD_DEVICE_STRING && *c == 0)
-        {
+        if is_driver_installed() {
             *is_async = false;
             return Ok(false);
         }
@@ -648,12 +654,19 @@ pub mod amyuni_idd {
         drop(tm);
 
         let mut is_async = false;
-        if let Err(e) = check_install_driver(&mut is_async) {
-            log::error!("Failed to install driver: {}", e);
-            bail!("Failed to install driver.");
-        }
+        let installed_now = match check_install_driver(&mut is_async) {
+            Ok(installed) => installed,
+            Err(e) => {
+                log::error!("Failed to install driver: {}", e);
+                bail!("Failed to install driver.");
+            }
+        };
 
-        plug_in_monitor_(true, is_async, Some(Duration::from_millis(3_000)))
+        plug_in_monitor_(
+            true,
+            is_async || installed_now,
+            Some(Duration::from_millis(3_000)),
+        )
     }
 
     pub fn plug_in_monitor() -> ResultType<()> {
