@@ -3694,16 +3694,20 @@ impl LoginConfigHandler {
             msg.custom_image_quality = quality << 8;
         }
         if let Some(custom_fps) = self.options.get("custom-fps") {
-            let mut custom_fps: i32 = parse_custom_fps(custom_fps).unwrap_or(30);
+            let max_allowed = if allow_more { 144 } else { 30 };
+            let default_fps = if allow_more { 60 } else { 30 };
+            let mut custom_fps: i32 = parse_custom_fps(custom_fps).unwrap_or(default_fps);
             if custom_fps < 1 {
                 custom_fps = 1;
             }
-            let max_allowed = if allow_more { 144 } else { 30 };
             if custom_fps > max_allowed {
                 custom_fps = max_allowed;
             }
             msg.custom_fps = custom_fps;
             *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+        } else if allow_more {
+            msg.custom_fps = 60;
+            *self.custom_fps.lock().unwrap() = Some(60);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {

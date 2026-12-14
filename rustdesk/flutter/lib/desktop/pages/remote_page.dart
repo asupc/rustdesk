@@ -1013,6 +1013,7 @@ class _RemotePageState extends State<RemotePage>
                         zoomCursor: _zoomCursor,
                         cursorOverImage: _cursorOverImage,
                         keyboardEnabled: _keyboardEnabled,
+                        showRemoteCursor: _showRemoteCursor,
                         remoteCursorMoved: _remoteCursorMoved,
                         listenerBuilder: (child) =>
                             _buildRawTouchAndPointerRegion(
@@ -1118,6 +1119,7 @@ class ImagePaint extends StatefulWidget {
   final RxBool zoomCursor;
   final RxBool cursorOverImage;
   final RxBool keyboardEnabled;
+  final RxBool showRemoteCursor;
   final RxBool remoteCursorMoved;
   final Widget Function(Widget)? listenerBuilder;
 
@@ -1128,6 +1130,7 @@ class ImagePaint extends StatefulWidget {
       required this.zoomCursor,
       required this.cursorOverImage,
       required this.keyboardEnabled,
+      required this.showRemoteCursor,
       required this.remoteCursorMoved,
       this.listenerBuilder})
       : super(key: key);
@@ -1144,6 +1147,7 @@ class _ImagePaintState extends State<ImagePaint> {
   RxBool get zoomCursor => widget.zoomCursor;
   RxBool get cursorOverImage => widget.cursorOverImage;
   RxBool get keyboardEnabled => widget.keyboardEnabled;
+  RxBool get showRemoteCursor => widget.showRemoteCursor;
   RxBool get remoteCursorMoved => widget.remoteCursorMoved;
   Widget Function(Widget)? get listenerBuilder => widget.listenerBuilder;
 
@@ -1176,7 +1180,9 @@ class _ImagePaintState extends State<ImagePaint> {
                           ? SystemMouseCursors.none
                           : keyboardEnabled.isTrue
                               ? (() {
-                                  if (remoteCursorMoved.isTrue) {
+                                  // Keep zero-latency local hardware cursor unless remote cursor overlay is explicitly enabled.
+                                  if (showRemoteCursor.isTrue &&
+                                      remoteCursorMoved.isTrue) {
                                     _lastRemoteCursorMoved = true;
                                     return SystemMouseCursors.none;
                                   } else {

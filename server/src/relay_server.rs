@@ -41,7 +41,7 @@ lazy_static::lazy_static! {
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
 static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in ms
-static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
+static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(64 * 1024 * 1024); // in bit/s
 static TOTAL_BANDWIDTH: AtomicUsize = AtomicUsize::new(1024 * 1024 * 1024); // in bit/s
 static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // in bit/s
 // Only the relay request that opens a pair is a framed message of ours; pairing lifts this
@@ -321,7 +321,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 .iter()
                 .map(|x| (x.0.clone(), *x.1))
                 .collect();
-            tmp.sort_by(|a, b| ((b.1).1).partial_cmp(&(a.1).1).unwrap());
+            tmp.sort_by(|a, b| ((b.1).1).cmp(&(a.1).1));
             for (ip, (elapsed, total, highest, speed)) in tmp {
                 if elapsed == 0 {
                     continue;
