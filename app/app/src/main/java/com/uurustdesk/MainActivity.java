@@ -14,6 +14,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -24,6 +25,7 @@ import android.os.Vibrator;
 import android.text.InputType;
 import android.text.method.PasswordTransformationMethod;
 import android.util.Base64;
+import android.util.DisplayMetrics;
 import android.util.LruCache;
 import android.util.Rational;
 import android.view.DisplayCutout;
@@ -71,6 +73,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private static final String MOUSE_BUTTONS_PREFERENCE = "remote_mouse_buttons";
     private static final String SESSION_PORTRAIT_PREFERENCE = "remote_session_portrait";
     private static final String KEY_MAPPING_PREFERENCE = "remote_key_mapping";
+    private static final String FOLLOW_CONTROLLER_RESOLUTION_PREF_PREFIX = "remote_follow_controller_resolution_";
     private static final String CONNECTION_INTERRUPTED_MESSAGE = "远程连接已中断，请检查网络及远端设备后重试。";
     private static final long PEER_STATUS_REFRESH_INTERVAL_MS = 15_000;
     private static final String PEER_NAME_PREFERENCE_PREFIX = "peer_name_";
@@ -173,6 +176,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private int displayIndex;
     private int originX;
     private int originY;
+    private boolean followControllerResolution;
+    private String lastFollowResolutionKey = "";
+    private int lastFollowResolutionDisplay = -1;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -339,6 +345,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         reconnectingAfterDisconnect = false;
         boolean devicePortrait = getResources().getConfiguration().orientation != Configuration.ORIENTATION_LANDSCAPE;
         portraitSession = preferences.getBoolean(SESSION_PORTRAIT_PREFERENCE, devicePortrait);
+        followControllerResolution = preferences.getBoolean(followControllerResolutionPrefKey(id), false);
+        lastFollowResolutionKey = "";
+        lastFollowResolutionDisplay = -1;
         captureShortcut = false;
         peerPlatform = "";
         tabletTouchSupported = false;
@@ -560,6 +569,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 setDisplays(array(event.optString("displays")));
                 setDisplay(event.optInt("current_display"), false);
                 updateControlAvailability();
+                lastFollowResolutionKey = "";
+                lastFollowResolutionDisplay = -1;
+                applyFollowControllerResolution(false);
                 if (!hasFrame) remote.setStatus("已连接，等待远程画面");
             }
             case "sync_peer_info", "update_displays" -> {
@@ -574,6 +586,10 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 originY = event.optInt("y");
                 remote.setCursorEmbedded(event.optInt("cursor_embedded") == 1);
                 if (event.has("resolutions")) setResolutions(event.optJSONArray("resolutions"));
+                if (displayIndex != lastFollowResolutionDisplay) {
+                    lastFollowResolutionKey = "";
+                }
+                applyFollowControllerResolution(false);
                 controls.refreshSessionActions();
             }
             case "cursor_position" -> remote.setRemoteCursorPosition(event.optInt("x") - originX,
@@ -591,10 +607,12 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 }
                 if (event.has("clipboard")) clipboardAllowed = event.optBoolean("clipboard");
                 if (event.has("keyboard")) {
+                    boolean previousAllowed = keyboardAllowed;
                     boolean allowed = event.optBoolean("keyboard");
                     if (!allowed) keyboardPanel.hidePanel();
                     keyboardAllowed = allowed;
                     updateControlAvailability();
+                    if (!previousAllowed && keyboardAllowed) applyFollowControllerResolution(false);
                 }
                 controls.refreshSessionActions();
             }
@@ -1689,6 +1707,78 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         return picker;
     }
 
+    private String followControllerResolutionPrefKey(String id) {
+        return FOLLOW_CONTROLLER_RESOLUTION_PREF_PREFIX + (id == null ? "" : id);
+    }
+
+    private void setFollowControllerResolutionEnabled(boolean enabled) {
+        followControllerResolution = enabled;
+        if (peerId != null && !peerId.isEmpty()) {
+            preferences.edit().putBoolean(followControllerResolutionPrefKey(peerId), enabled).apply();
+        }
+        if (!enabled) {
+            lastFollowResolutionKey = "";
+            lastFollowResolutionDisplay = -1;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int[] currentControllerResolution() {
+        int w = 0;
+        int h = 0;
+        WindowManager wm = getWindowManager();
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Rect bounds = wm.getCurrentWindowMetrics().getBounds();
+                w = bounds.width();
+                h = bounds.height();
+            } else {
+                DisplayMetrics metrics = new DisplayMetrics();
+                wm.getDefaultDisplay().getRealMetrics(metrics);
+                w = metrics.widthPixels;
+                h = metrics.heightPixels;
+            }
+        }
+        if ((w <= 0 || h <= 0) && remote != null) {
+            w = remote.getWidth();
+            h = remote.getHeight();
+        }
+        return RemoteResolutionMatcher.targetControllerSize(w, h, portraitSession, isInMultiWindowMode());
+    }
+
+    private Resolution matchFollowControllerResolution(List<Resolution> candidates, int[] controller) {
+        if (controller == null || controller.length < 2 || candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        List<int[]> raw = new ArrayList<>(candidates.size());
+        for (Resolution r : candidates) {
+            raw.add(new int[]{r.width(), r.height()});
+        }
+        int matched = RemoteResolutionMatcher.matchBestIndex(controller[0], controller[1], raw);
+        return matched >= 0 ? candidates.get(matched) : null;
+    }
+
+    private void applyFollowControllerResolution(boolean force) {
+        if (connection == null || !authenticated || !canControl() || resolutions.isEmpty()) return;
+        if (!force && !followControllerResolution) return;
+        int[] controller = currentControllerResolution();
+        Resolution target = matchFollowControllerResolution(resolutions, controller);
+        if (target == null) return;
+        String key = displayIndex + ":" + controller[0] + "x" + controller[1]
+                + "->" + target.width() + "x" + target.height();
+        if (remoteWidth == target.width() && remoteHeight == target.height()) {
+            lastFollowResolutionKey = key;
+            lastFollowResolutionDisplay = displayIndex;
+            return;
+        }
+        if (!force && displayIndex == lastFollowResolutionDisplay && key.equals(lastFollowResolutionKey)) {
+            return;
+        }
+        lastFollowResolutionKey = key;
+        lastFollowResolutionDisplay = displayIndex;
+        command("resolution", "", displayIndex, target.width(), target.height());
+    }
+
     private void chooseResolution() {
         List<Resolution> choices = new ArrayList<>(resolutions);
         if (choices.isEmpty()) {
@@ -1696,14 +1786,23 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             return;
         }
         int display = displayIndex;
-        String[] labels = new String[choices.size()];
-        for (int i = 0; i < choices.size(); i++) labels[i] = choices.get(i).label();
-        int selected = choices.indexOf(new Resolution(remoteWidth, remoteHeight));
+        Resolution matched = matchFollowControllerResolution(choices, currentControllerResolution());
+        String[] labels = new String[choices.size() + 1];
+        labels[0] = matched != null ? "跟随控制端（" + matched.label() + "）" : "跟随控制端";
+        for (int i = 0; i < choices.size(); i++) labels[i + 1] = choices.get(i).label();
+        int currentIdx = choices.indexOf(new Resolution(remoteWidth, remoteHeight));
+        int selected = followControllerResolution ? 0 : (currentIdx >= 0 ? currentIdx + 1 : -1);
         showSessionDialog(new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK).setTitle("分辨率")
                 .setSingleChoiceItems(labels, selected, (dialog, row) -> {
                     dialog.dismiss();
                     if (display != displayIndex) return;
-                    Resolution resolution = choices.get(row);
+                    if (row == 0) {
+                        setFollowControllerResolutionEnabled(true);
+                        applyFollowControllerResolution(true);
+                        return;
+                    }
+                    setFollowControllerResolutionEnabled(false);
+                    Resolution resolution = choices.get(row - 1);
                     command("resolution", "", display, resolution.width(), resolution.height());
                 }).setNegativeButton("关闭", null).create());
     }
@@ -2146,6 +2245,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         preferences.edit().putBoolean(SESSION_PORTRAIT_PREFERENCE, portraitSession).apply();
         setRequestedOrientation(portraitSession ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        applyFollowControllerResolution(false);
     }
 
     @Override public void onConfigurationChanged(Configuration configuration) {
@@ -2166,7 +2266,10 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             if (viewportChanged) keyMapping.release();
             styleWindow(true);
             applySystemBars(true);
-            if (viewportChanged) remote.resetViewport();
+            if (viewportChanged) {
+                remote.resetViewport();
+                applyFollowControllerResolution(false);
+            }
         }
     }
 
@@ -2392,6 +2495,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         if (gamepad != null) gamepad.close();
         gamepad = null;
         if (connection != null) connection.close();
+        followControllerResolution = false;
+        lastFollowResolutionKey = "";
+        lastFollowResolutionDisplay = -1;
         cursorShapes.evictAll();
         connection = null;
         keyboard = null;
