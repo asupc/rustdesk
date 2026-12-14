@@ -296,6 +296,7 @@ class _DesktopTabState extends State<DesktopTab>
     with MultiWindowListener, WindowListener {
   Timer? _macOSCheckRestoreTimer;
   int _macOSCheckRestoreCounter = 0;
+  bool _isClosingMainWindow = false;
 
   bool get showLogo => widget.showLogo;
   bool get showTitle => widget.showTitle;
@@ -375,9 +376,18 @@ class _DesktopTabState extends State<DesktopTab>
     setState(() {});
   }
 
+  void _ensureMainWindowRegistered() {
+    if (isMainWindow &&
+        !_isClosingMainWindow &&
+        !rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
+      unawaited(rustDeskWinManager.registerActiveWindow(kMainWindowId));
+    }
+  }
+
   @override
   void onWindowFocus() {
     stateGlobal.isFocused.value = true;
+    _ensureMainWindowRegistered();
   }
 
   @override
@@ -396,8 +406,16 @@ class _DesktopTabState extends State<DesktopTab>
   }
 
   @override
+  void onWindowRestore() {
+    stateGlobal.setMinimized(false);
+    _ensureMainWindowRegistered();
+    super.onWindowRestore();
+  }
+
+  @override
   void onWindowMaximize() {
     stateGlobal.setMinimized(false);
+    _ensureMainWindowRegistered();
     _setMaximized(true);
     super.onWindowMaximize();
   }
@@ -405,6 +423,7 @@ class _DesktopTabState extends State<DesktopTab>
   @override
   void onWindowUnmaximize() {
     stateGlobal.setMinimized(false);
+    _ensureMainWindowRegistered();
     _setMaximized(false);
     super.onWindowUnmaximize();
   }
@@ -493,19 +512,24 @@ class _DesktopTabState extends State<DesktopTab>
 
     // hide window on close
     if (isMainWindow) {
-      if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
-        await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
-      }
-      if (await _isLinuxWindowClosed()) return;
-      // macOS specific workaround, the window is not hiding when in fullscreen.
-      if (isMacOS && await windowManager.isFullScreen()) {
-        await windowManager.setFullScreen(false);
-        await macOSWindowClose(
-          () async => await windowManager.isFullScreen(),
-          mainWindowClose,
-        );
-      } else {
-        await mainWindowClose();
+      _isClosingMainWindow = true;
+      try {
+        if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
+          await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
+        }
+        if (await _isLinuxWindowClosed()) return;
+        // macOS specific workaround, the window is not hiding when in fullscreen.
+        if (isMacOS && await windowManager.isFullScreen()) {
+          await windowManager.setFullScreen(false);
+          await macOSWindowClose(
+            () async => await windowManager.isFullScreen(),
+            mainWindowClose,
+          );
+        } else {
+          await mainWindowClose();
+        }
+      } finally {
+        _isClosingMainWindow = false;
       }
     } else {
       // it's safe to hide the subwindow

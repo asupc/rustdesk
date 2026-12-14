@@ -59,6 +59,8 @@ class RustDeskMultiWindowManager {
 
   final Set<int> _inactiveWindows = {};
   final Set<int> _activeWindows = {};
+  int? _lastUnregisteredWindowId;
+  int? get lastUnregisteredWindowId => _lastUnregisteredWindowId;
   final List<AsyncCallback> _windowActiveCallbacks = List.empty(growable: true);
   final List<int> _remoteDesktopWindows = List.empty(growable: true);
   final List<int> _fileTransferWindows = List.empty(growable: true);
@@ -526,6 +528,13 @@ class RustDeskMultiWindowManager {
     return _activeWindows;
   }
 
+  @visibleForTesting
+  void resetActiveWindowTrackingForTest() {
+    _activeWindows.clear();
+    _inactiveWindows.clear();
+    _lastUnregisteredWindowId = null;
+  }
+
   Future<void> _notifyActiveWindow() async {
     for (final callback in _windowActiveCallbacks) {
       await callback.call();
@@ -535,6 +544,9 @@ class RustDeskMultiWindowManager {
   Future<void> registerActiveWindow(int windowId) async {
     _activeWindows.add(windowId);
     _inactiveWindows.remove(windowId);
+    if (windowId == kMainWindowId && _lastUnregisteredWindowId == kMainWindowId) {
+      _lastUnregisteredWindowId = null;
+    }
     await _notifyActiveWindow();
   }
 
@@ -546,6 +558,7 @@ class RustDeskMultiWindowManager {
   /// `rustDeskWinManager.call(WindowType.Main, kWindowEventHide, {"id": windowId!});`
   Future<void> unregisterActiveWindow(int windowId) async {
     _activeWindows.remove(windowId);
+    _lastUnregisteredWindowId = windowId;
     if (windowId != kMainWindowId) {
       _inactiveWindows.add(windowId);
     }

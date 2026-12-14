@@ -25,22 +25,32 @@ class _Binding extends Fake implements RustdeskImpl {
 void main() {
   final binding = _Binding();
   final calls = <MethodCall>[];
+  bool mainWindowVisible = false;
   const channel = MethodChannel('window_manager');
 
   setUp(() {
     platformFFI.setBindingForTesting(binding);
     binding.closeToTray = '';
     binding.nativeCleanupCalls = 0;
-    rustDeskWinManager.getActiveWindows().clear();
+    mainWindowVisible = false;
+    rustDeskWinManager.resetActiveWindowTrackingForTest();
     calls.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'isVisible') {
+        return mainWindowVisible;
+      }
       calls.add(call);
+      if (call.method == 'hide') {
+        mainWindowVisible = false;
+      } else if (call.method == 'show') {
+        mainWindowVisible = true;
+      }
       return null;
     });
   });
   tearDown(() {
-    rustDeskWinManager.getActiveWindows().clear();
+    rustDeskWinManager.resetActiveWindowTrackingForTest();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
   });
@@ -52,6 +62,7 @@ void main() {
         .unregisterActiveWindowListener(onActiveWindowChanged));
 
     for (var i = 0; i < 2; i++) {
+      mainWindowVisible = true;
       await rustDeskWinManager.registerActiveWindow(kMainWindowId);
       await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
     }
@@ -62,6 +73,7 @@ void main() {
   testWidgets('closing the last remote window keeps a hidden host running',
       (tester) async {
     binding.closeToTray = 'Y';
+    mainWindowVisible = false;
     rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
     addTearDown(() => rustDeskWinManager
         .unregisterActiveWindowListener(onActiveWindowChanged));
@@ -72,6 +84,39 @@ void main() {
     await rustDeskWinManager.registerActiveWindow(kMainWindowId);
 
     expect(calls.map((call) => call.method), ['hide']);
+    expect(rustDeskWinManager.getActiveWindows(), contains(kMainWindowId));
+  }, skip: !isWindows);
+
+  testWidgets(
+      'closing a remote window while main window is visible preserves main window with close-to-tray on',
+      (tester) async {
+    binding.closeToTray = 'Y';
+    mainWindowVisible = true;
+    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+    addTearDown(() => rustDeskWinManager
+        .unregisterActiveWindowListener(onActiveWindowChanged));
+
+    // Simulates tray restore via native ShowWindow before DesktopTab re-registers.
+    await rustDeskWinManager.registerActiveWindow(7);
+    await rustDeskWinManager.unregisterActiveWindow(7);
+
+    expect(calls, isEmpty);
+    expect(rustDeskWinManager.getActiveWindows(), contains(kMainWindowId));
+  }, skip: !isWindows);
+
+  testWidgets(
+      'closing a remote window while main window is visible does not close main window with close-to-tray off',
+      (tester) async {
+    binding.closeToTray = 'N';
+    mainWindowVisible = true;
+    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+    addTearDown(() => rustDeskWinManager
+        .unregisterActiveWindowListener(onActiveWindowChanged));
+
+    await rustDeskWinManager.registerActiveWindow(7);
+    await rustDeskWinManager.unregisterActiveWindow(7);
+
+    expect(calls, isEmpty);
     expect(rustDeskWinManager.getActiveWindows(), contains(kMainWindowId));
   }, skip: !isWindows);
 

@@ -2527,14 +2527,10 @@ connectMainDesktop(String id,
     String? connToken,
     bool? isSharedPassword,
     String loginMethod = ''}) async {
-  if ((password == null || password.isEmpty) &&
-      (connToken == null || connToken.isEmpty) &&
-      loginMethod.isEmpty &&
-      gFFI.accountSyncModel.isLoggedIn) {
-    final ticket = await gFFI.accountSyncModel.requestSameAccountTicket(id);
-    if (ticket != null && ticket.isNotEmpty) {
-      password = '$kSameAccountTicketPrefix$ticket';
-    }
+  if (isWindows &&
+      !rustDeskWinManager.getActiveWindows().contains(kMainWindowId) &&
+      await _isMainWindowVisibleSafe()) {
+    await rustDeskWinManager.registerActiveWindow(kMainWindowId);
   }
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
@@ -2847,11 +2843,26 @@ bool isRunningInPortableMode() {
 bool get closeMainWindowToTray =>
     isWeb || bind.mainGetLocalOption(key: kOptionCloseToTray) != 'N';
 
+Future<bool> _isMainWindowVisibleSafe() async {
+  try {
+    return await windowManager.isVisible();
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Window status callback
 Future<void> onActiveWindowChanged() async {
   print(
       "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
   if (rustDeskWinManager.getActiveWindows().isEmpty) {
+    if (isWindows &&
+        rustDeskWinManager.lastUnregisteredWindowId != null &&
+        rustDeskWinManager.lastUnregisteredWindowId != kMainWindowId &&
+        await _isMainWindowVisibleSafe()) {
+      await rustDeskWinManager.registerActiveWindow(kMainWindowId);
+      return;
+    }
     // Portable Windows hosts run the incoming service in this process. An empty
     // visible-window list must not shut it down when closing to the tray.
     if (isWindows && closeMainWindowToTray) {
