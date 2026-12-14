@@ -23,6 +23,7 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
+import '../../utils/remote_resolution.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -1559,22 +1560,73 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
     child: Text(translate("Resolution")),
     onPressed: () {
       ffi.dialogManager.show((setState, close, context) {
-        final children = resolutions
-            .map((e) => getRadio<String>(
-                  Text('${e.width}x${e.height}'),
-                  '${e.width}x${e.height}',
-                  '${display.width}x${display.height}',
-                  (value) {
-                    close();
-                    bind.sessionChangeResolution(
-                      sessionId: ffi.sessionId,
-                      display: pi.currentDisplay,
-                      width: e.width,
-                      height: e.height,
-                    );
-                  },
-                ))
-            .toList();
+        final followEnabled = resolveFollowControllerEnabled(
+          peerOptionValue: bind.mainGetPeerFlutterOptionSync(
+            id: id,
+            k: kOptionFollowControllerResolution,
+          ),
+          defaultOptionValue: bind.mainGetUserDefaultOption(
+            key: kOptionFollowControllerResolution,
+          ),
+        );
+        final views = WidgetsBinding.instance.platformDispatcher.views;
+        Resolution? controllerRes;
+        if (views.isNotEmpty) {
+          final size = views.first.physicalSize;
+          if (size.width > 0 && size.height > 0) {
+            controllerRes = Resolution(size.width.round(), size.height.round());
+          }
+        }
+        final matched = selectFollowControllerResolution(
+          controllerResolution: controllerRes,
+          supportedResolutions: resolutions,
+          isVirtualDisplay: ffiModel.isVirtualDisplayResolution,
+        );
+        final groupValue = followEnabled
+            ? kFollowControllerResolutionValue
+            : '${display.width}x${display.height}';
+        final followLabel = matched != null
+            ? '${translate('resolution_follow_controller_tip')} ${matched.width}x${matched.height}'
+            : translate('resolution_follow_controller_tip');
+        final children = <Widget>[
+          getRadio<String>(
+            Text(followLabel),
+            kFollowControllerResolutionValue,
+            groupValue,
+            (value) async {
+              close();
+              await bind.sessionSetFlutterOption(
+                sessionId: ffi.sessionId,
+                k: kOptionFollowControllerResolution,
+                v: 'Y',
+              );
+              await ffiModel.applyFollowControllerResolution(
+                peerId: id,
+                force: true,
+              );
+            },
+          ),
+          ...resolutions.map((e) => getRadio<String>(
+                Text('${e.width}x${e.height}'),
+                '${e.width}x${e.height}',
+                groupValue,
+                (value) async {
+                  close();
+                  await bind.sessionSetFlutterOption(
+                    sessionId: ffi.sessionId,
+                    k: kOptionFollowControllerResolution,
+                    v: 'N',
+                  );
+                  ffiModel.resetFollowControllerResolutionTracking();
+                  await bind.sessionChangeResolution(
+                    sessionId: ffi.sessionId,
+                    display: pi.currentDisplay,
+                    width: e.width,
+                    height: e.height,
+                  );
+                },
+              )),
+        ];
         return CustomAlertDialog(
           title: Text(translate('Resolution')),
           content: Column(

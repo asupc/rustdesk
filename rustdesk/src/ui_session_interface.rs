@@ -16,7 +16,7 @@ use base::message_proto::*;
 use bytes::Bytes;
 use hbb_common::{
     allow_err,
-    config::{Config, LocalConfig, PeerConfig},
+    config::{Config, LocalConfig, PeerConfig, UserDefaultConfig},
     get_version_number, log,
     rendezvous_proto::ConnType,
     tokio::{
@@ -57,12 +57,52 @@ use crate::{client::Data, client::Interface};
 mod mobile_wheel;
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
+const OPTION_FOLLOW_CONTROLLER_RESOLUTION: &str = "follow-controller-resolution";
+
+pub(crate) fn resolve_follow_controller_resolution_enabled(
+    peer_option: &str,
+    default_option: &str,
+) -> bool {
+    match peer_option {
+        "Y" => true,
+        "N" => false,
+        _ => default_option == "Y",
+    }
+}
 
 pub(crate) fn should_refresh_same_account_ticket(
     pass: &str,
     initial_ticket_used: &AtomicBool,
 ) -> bool {
     crate::client::is_same_account_ticket(pass) && initial_ticket_used.swap(true, Ordering::SeqCst)
+}
+
+pub(crate) fn should_prefetch_same_account_ticket(
+    pass: &str,
+    initial_ticket_used: bool,
+    has_session_password: bool,
+    skips_saved_password: bool,
+    has_switch_uuid: bool,
+    has_shared_password: bool,
+    has_access_token: bool,
+    target_id: &str,
+    my_id: &str,
+) -> bool {
+    if !has_access_token || skips_saved_password || has_switch_uuid || has_shared_password {
+        return false;
+    }
+    let target = crate::client::strip_peer_server_suffix(target_id);
+    let me = crate::client::strip_peer_server_suffix(my_id);
+    if target.is_empty() || (!me.is_empty() && target == me) {
+        return false;
+    }
+    if crate::client::is_same_account_ticket(pass) {
+        return initial_ticket_used;
+    }
+    if pass.is_empty() {
+        return !has_session_password;
+    }
+    false
 }
 
 #[derive(Clone, Default)]
@@ -856,9 +896,13 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn switch_display(&self, display: i32) {
-        let (w, h) = match self.lc.read().unwrap().get_custom_resolution(display) {
-            Some((w, h)) => (w, h),
-            None => (0, 0),
+        let (w, h) = if self.is_follow_controller_resolution_enabled() {
+            (0, 0)
+        } else {
+            match self.lc.read().unwrap().get_custom_resolution(display) {
+                Some((w, h)) => (w, h),
+                None => (0, 0),
+            }
         };
 
         let mut misc = Misc::new();
@@ -1543,7 +1587,20 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    fn is_follow_controller_resolution_enabled(&self) -> bool {
+        let peer_option = self.get_flutter_option(OPTION_FOLLOW_CONTROLLER_RESOLUTION.to_owned());
+        let default_option = UserDefaultConfig::load().get(OPTION_FOLLOW_CONTROLLER_RESOLUTION);
+        resolve_follow_controller_resolution_enabled(&peer_option, &default_option)
+    }
+
     fn set_custom_resolution(&self, display: &SwitchDisplay) {
+        if self.is_follow_controller_resolution_enabled() {
+            self.lc
+                .write()
+                .unwrap()
+                .set_custom_resolution(display.display, None);
+            return;
+        }
         if display.width == display.original_resolution.width
             && display.height == display.original_resolution.height
         {
@@ -1587,6 +1644,9 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[inline]
     fn try_change_init_resolution(&self, display: i32) {
+        if self.is_follow_controller_resolution_enabled() {
+            return;
+        }
         let Some((w, h)) = self.lc.read().unwrap().get_custom_resolution(display) else {
             return;
         };
@@ -1908,6 +1968,36 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 .unwrap_or_default();
             return handle_hash(self.lc.clone(), &refreshed, hash, self, trust, peer).await;
         }
+        let should_prefetch = {
+            let lc = self.lc.read().unwrap();
+            let has_session_password = lc.has_session_password();
+            let skips_saved_password = lc.skips_saved_password();
+            let has_switch_uuid = lc.has_switch_uuid();
+            let has_shared_password = lc.has_shared_password();
+            let has_access_token = !LocalConfig::get_option("access_token").trim().is_empty();
+            should_prefetch_same_account_ticket(
+                pass,
+                self.initial_ticket_used.load(Ordering::SeqCst),
+                has_session_password,
+                skips_saved_password,
+                has_switch_uuid,
+                has_shared_password,
+                has_access_token,
+                &self.get_id(),
+                &Config::get_id(),
+            )
+        };
+        if should_prefetch {
+            let target_id = self.get_id();
+            let ticket_pass = crate::client::request_same_account_ticket(&target_id)
+                .await
+                .map(|ticket| {
+                    self.initial_ticket_used.store(true, Ordering::SeqCst);
+                    format!("{}{}", crate::client::SAME_ACCOUNT_TICKET_PREFIX, ticket)
+                })
+                .unwrap_or_default();
+            return handle_hash(self.lc.clone(), &ticket_pass, hash, self, trust, peer).await;
+        }
         handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
     }
 
@@ -2143,5 +2233,67 @@ mod uu_session_ticket_tests {
         assert!(used.load(Ordering::SeqCst));
 
         assert!(should_refresh_same_account_ticket(&ticket, &used));
+    }
+
+    #[test]
+    fn same_account_ticket_prefetch_checks_eligibility() {
+        assert!(should_prefetch_same_account_ticket(
+            "",
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            "987654321@rustdesk.678120.cn",
+            "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "", false, false, false, false, false, false, "987654321", "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "", false, false, false, false, false, true, "123456789@server", "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "manual-pass", false, false, false, false, false, true, "987654321", "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "", false, true, false, false, false, true, "987654321", "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "", false, false, true, false, false, true, "987654321", "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "", false, false, false, true, false, true, "987654321", "123456789",
+        ));
+        assert!(!should_prefetch_same_account_ticket(
+            "", false, false, false, false, true, true, "987654321", "123456789",
+        ));
+
+        let ticket = format!("{}jwt-1", crate::client::SAME_ACCOUNT_TICKET_PREFIX);
+        assert!(!should_prefetch_same_account_ticket(
+            &ticket, false, false, false, false, false, true, "987654321", "123456789",
+        ));
+        assert!(should_prefetch_same_account_ticket(
+            &ticket, true, false, false, false, false, true, "987654321", "123456789",
+        ));
+    }
+}
+
+#[cfg(test)]
+mod uu_follow_resolution_tests {
+    use super::resolve_follow_controller_resolution_enabled;
+
+    #[test]
+    fn follow_controller_resolution_respects_peer_override_before_default() {
+        assert!(resolve_follow_controller_resolution_enabled("Y", "N"));
+        assert!(resolve_follow_controller_resolution_enabled("Y", ""));
+        assert!(!resolve_follow_controller_resolution_enabled("N", "Y"));
+        assert!(!resolve_follow_controller_resolution_enabled("N", ""));
+        assert!(resolve_follow_controller_resolution_enabled("", "Y"));
+        assert!(!resolve_follow_controller_resolution_enabled("", "N"));
+        assert!(!resolve_follow_controller_resolution_enabled("", ""));
+        assert!(resolve_follow_controller_resolution_enabled("other", "Y"));
+        assert!(!resolve_follow_controller_resolution_enabled("other", ""));
     }
 }

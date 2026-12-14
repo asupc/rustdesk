@@ -29,6 +29,7 @@ import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/utils/remote_resolution.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
@@ -56,6 +57,31 @@ typedef ReconnectHandle = Function(OverlayDialogManager, SessionID, bool);
 final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
+const kSilentPeerResetCooldown = Duration(seconds: 15);
+const kSilentPeerResetReconnectDelay = Duration(milliseconds: 400);
+
+bool shouldSilentlyReconnectOnPeerReset({
+  required String? type,
+  required String? title,
+  required String? text,
+  required bool hasRetry,
+  required bool peerInfoSet,
+  required DateTime? lastSilentResetAt,
+  DateTime? now,
+}) {
+  if (type != 'error' ||
+      title != 'Connection Error' ||
+      text != 'Reset by the peer' ||
+      !hasRetry ||
+      !peerInfoSet) {
+    return false;
+  }
+  if (lastSilentResetAt == null) {
+    return true;
+  }
+  return (now ?? DateTime.now()).difference(lastSilentResetAt) >=
+      kSilentPeerResetCooldown;
+}
 
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
@@ -121,6 +147,13 @@ class FfiModel with ChangeNotifier {
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
+  Timer? _silentResetReconnectTimer;
+  DateTime? _lastSilentPeerResetAt;
+  String? _lastFollowResolutionKey;
+  int? _lastFollowResolutionDisplay;
+  bool _applyingFollowResolution = false;
+  bool _pendingFollowResolutionRetry = false;
+  String _currentPeerId = '';
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
@@ -138,6 +171,124 @@ class FfiModel with ChangeNotifier {
   Timer? timerScreenshot;
 
   Rect? get rect => _rect;
+  Rect? scaledDisplayRect() {
+    final r = _rect;
+    if (r == null) return null;
+    final scale = _pi.scaleOfDisplay(_pi.currentDisplay);
+    if (scale <= 0) return r;
+    return Rect.fromLTWH(r.left, r.top, r.width / scale, r.height / scale);
+  }
+
+  void resetFollowControllerResolutionTracking() {
+    _lastFollowResolutionKey = null;
+    _lastFollowResolutionDisplay = null;
+  }
+
+  Future<bool> isFollowControllerResolutionEnabled() async {
+    final peerOpt = await bind.sessionGetFlutterOption(
+          sessionId: sessionId,
+          k: kOptionFollowControllerResolution,
+        ) ??
+        '';
+    final defaultOpt =
+        bind.mainGetUserDefaultOption(key: kOptionFollowControllerResolution);
+    return resolveFollowControllerEnabled(
+      peerOptionValue: peerOpt,
+      defaultOptionValue: defaultOpt,
+    );
+  }
+
+  Future<Resolution?> applyFollowControllerResolution({
+    String? peerId,
+    bool force = false,
+    bool resetDedup = false,
+    Future<Resolution?> Function()? controllerResolutionProvider,
+  }) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.connType != ConnType.defaultConn) {
+      return null;
+    }
+    if (!keyboard ||
+        _pi.isSet.isFalse ||
+        _pi.currentDisplay == kAllDisplayValue) {
+      return null;
+    }
+    final canChangeResolution = isVirtualDisplayResolution ||
+        _pi.resolutions.length > 1 ||
+        (force && _pi.resolutions.isNotEmpty);
+    if (!canChangeResolution) {
+      return null;
+    }
+
+    if (_applyingFollowResolution) {
+      _pendingFollowResolutionRetry = true;
+      return null;
+    }
+
+    _applyingFollowResolution = true;
+    try {
+      if (resetDedup) {
+        resetFollowControllerResolutionTracking();
+      }
+      if (!force && !await isFollowControllerResolutionEnabled()) {
+        return null;
+      }
+      final localRes = await (controllerResolutionProvider ??
+          resolveControllerScreenResolution)();
+      if (localRes == null) {
+        return null;
+      }
+      final target = selectFollowControllerResolution(
+        controllerResolution: localRes,
+        supportedResolutions: _pi.resolutions,
+        isVirtualDisplay: isVirtualDisplayResolution,
+      );
+      if (target == null) {
+        return null;
+      }
+      final display = _pi.currentDisplay;
+      if (display == kAllDisplayValue) {
+        return null;
+      }
+      final dedupKey = buildFollowResolutionDedupKey(
+        display: display,
+        controllerResolution: localRes,
+        targetResolution: target,
+      );
+      final cur = scaledDisplayRect();
+      if (cur != null &&
+          cur.width.round() == target.width &&
+          cur.height.round() == target.height) {
+        _lastFollowResolutionKey = dedupKey;
+        _lastFollowResolutionDisplay = display;
+        return target;
+      }
+      if (!force &&
+          _lastFollowResolutionDisplay == display &&
+          _lastFollowResolutionKey == dedupKey) {
+        return null;
+      }
+      _lastFollowResolutionKey = dedupKey;
+      _lastFollowResolutionDisplay = display;
+      await bind.sessionChangeResolution(
+        sessionId: sessionId,
+        display: display,
+        width: target.width,
+        height: target.height,
+      );
+      return target;
+    } finally {
+      _applyingFollowResolution = false;
+      if (_pendingFollowResolutionRetry) {
+        _pendingFollowResolutionRetry = false;
+        final retryPeerId = peerId ?? _currentPeerId;
+        unawaited(applyFollowControllerResolution(
+          peerId: retryPeerId.isEmpty ? null : retryPeerId,
+          controllerResolutionProvider: controllerResolutionProvider,
+        ));
+      }
+    }
+  }
   bool get isOriginalResolutionSet =>
       _pi.tryGetDisplayIfNotAllDisplay()?.isOriginalResolutionSet ?? false;
   bool get isVirtualDisplayResolution =>
@@ -244,6 +395,12 @@ class FfiModel with ChangeNotifier {
 
     debugPrint('updatePermission: $_permissions');
     notifyListeners();
+    if (!hadKeyboardPerm &&
+        hasKeyboardPerm &&
+        parent.target?.connType == ConnType.defaultConn &&
+        _pi.isSet.isTrue) {
+      unawaited(applyFollowControllerResolution(peerId: id));
+    }
   }
 
   bool get keyboard => _permissions['keyboard'] != false;
@@ -257,6 +414,11 @@ class FfiModel with ChangeNotifier {
     _inputBlocked = false;
     _timer?.cancel();
     _timer = null;
+    _lastSilentPeerResetAt = null;
+    resetFollowControllerResolutionTracking();
+    _applyingFollowResolution = false;
+    _pendingFollowResolutionRetry = false;
+    _currentPeerId = '';
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
     resetRestartReconnectState();
@@ -864,7 +1026,16 @@ class FfiModel with ChangeNotifier {
     if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
       handleResolutions(peerId, evt['resolutions']);
     }
+    _currentPeerId = peerId;
     notifyListeners();
+    if (parent.target?.connType == ConnType.defaultConn &&
+        (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display)) {
+      if (_lastFollowResolutionDisplay != null &&
+          _lastFollowResolutionDisplay != display) {
+        resetFollowControllerResolutionTracking();
+      }
+      unawaited(applyFollowControllerResolution(peerId: peerId));
+    }
   }
 
   cancelMsgBox(Map<String, dynamic> evt, SessionID sessionId) {
@@ -975,11 +1146,48 @@ class FfiModel with ChangeNotifier {
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
+      if (shouldSilentlyReconnectOnPeerReset(
+        type: type,
+        title: title,
+        text: text,
+        hasRetry: hasRetry,
+        peerInfoSet: _pi.isSet.isTrue,
+        lastSilentResetAt: _lastSilentPeerResetAt,
+      )) {
+        _lastSilentPeerResetAt = DateTime.now();
+        _timer?.cancel();
+        _timer = null;
+        resetRestartReconnectState();
+        parent.target?.inputModel.setRelativeMouseMode(false);
+        _cancelPendingMonitorRestore();
+        clearPermissions();
+        _silentResetReconnectTimer = Timer(kSilentPeerResetReconnectDelay, () {
+          _silentResetReconnectTimer = null;
+          if (parent.target?.closed == true) {
+            return;
+          }
+          bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+        });
+        _restartReconnectDelayTimer =
+            Timer(Duration(seconds: _restartReconnectSilentDelaySecs), () {
+          _restartReconnectDelayTimer = null;
+          if (parent.target?.closed == true) {
+            return;
+          }
+          reconnect(dialogManager, sessionId, false);
+        });
+        return;
+      }
+      if (title == 'Connection Error') {
+        resetRestartReconnectState();
+      }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     }
   }
 
   void resetRestartReconnectState() {
+    _silentResetReconnectTimer?.cancel();
+    _silentResetReconnectTimer = null;
     _restartReconnectDelayTimer?.cancel();
     _restartReconnectDelayTimer = null;
   }
@@ -1500,10 +1708,15 @@ class FfiModel with ChangeNotifier {
       await parent.target?.inputModel.updateKeyboardMode();
     }
 
+    _currentPeerId = peerId;
     notifyListeners();
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
+      if (connType == ConnType.defaultConn && pendingMonitorRestore == null) {
+        unawaited(
+            applyFollowControllerResolution(peerId: peerId, resetDedup: true));
+      }
     }
   }
 

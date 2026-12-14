@@ -24,6 +24,7 @@ import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
+import 'package:flutter_hbb/utils/remote_resolution.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
 enum _ToolbarEdge { top, right, bottom, left }
@@ -2273,7 +2274,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _getLocalResolutionWayland();
+      _loadLocalResolution();
     });
   }
 
@@ -2300,23 +2301,36 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     if (!visible) return Offstage();
     final showOriginalBtn =
         ffiModel.isOriginalResolutionSet && !ffiModel.isOriginalResolution;
-    final showFitLocalBtn = !_isRemoteResolutionFitLocal();
     _setGroupValue();
     return _SubmenuButton(
       ffi: widget.ffi,
       menuChildren: <Widget>[
             _OriginalResolutionMenuButton(context, showOriginalBtn),
-            _FitLocalResolutionMenuButton(context, showFitLocalBtn),
+            _FollowControllerResolutionMenuButton(context),
             _customResolutionMenuButton(context, isVirtualDisplay),
-            _menuDivider(showOriginalBtn, showFitLocalBtn, isVirtualDisplay),
+            Divider(),
           ] +
           _supportedResolutionMenuButtons(),
       child: Text(translate("Resolution")),
     );
   }
 
+  bool _isFollowControllerEnabled() => resolveFollowControllerEnabled(
+        peerOptionValue: bind.mainGetPeerFlutterOptionSync(
+          id: widget.id,
+          k: kOptionFollowControllerResolution,
+        ),
+        defaultOptionValue: bind.mainGetUserDefaultOption(
+          key: kOptionFollowControllerResolution,
+        ),
+      );
+
   _setGroupValue() {
     if (pi.currentDisplay == kAllDisplayValue) {
+      return;
+    }
+    if (_isFollowControllerEnabled()) {
+      _groupValue = kFollowControllerResolutionValue;
       return;
     }
     final lastGroupValue =
@@ -2329,53 +2343,12 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     }
   }
 
-  _menuDivider(
-      bool showOriginalBtn, bool showFitLocalBtn, bool isVirtualDisplay) {
-    return Offstage(
-      offstage: !(showOriginalBtn || showFitLocalBtn || isVirtualDisplay),
-      child: Divider(),
-    );
-  }
-
-  Future<void> _getLocalResolutionWayland() async {
-    if (!isWayland) return _getLocalResolution();
-    try {
-      final window = await window_size.getWindowInfo();
-      final screen = window.screen;
-      if (screen != null) {
-        setState(() {
-          _localResolution = Resolution(
-            screen.frame.width.toInt(),
-            screen.frame.height.toInt(),
-          );
-        });
-      }
-    } catch (e) {
-      debugPrint('Failed to get local resolution on Wayland: $e');
-    }
-  }
-
-  _getLocalResolution() {
-    _localResolution = null;
-    final String mainDisplay = bind.mainGetMainDisplay();
-    if (mainDisplay.isNotEmpty) {
-      try {
-        final display = json.decode(mainDisplay);
-        if (display['w'] != null && display['h'] != null) {
-          _localResolution = Resolution(display['w'], display['h']);
-          if (isWeb) {
-            if (display['scaleFactor'] != null) {
-              _localResolution = Resolution(
-                (display['w'] / display['scaleFactor']).toInt(),
-                (display['h'] / display['scaleFactor']).toInt(),
-              );
-            }
-          }
-        }
-      } catch (e) {
-        debugPrint('Failed to decode $mainDisplay, $e');
-      }
-    }
+  Future<void> _loadLocalResolution() async {
+    final resolution = await resolveControllerScreenResolution();
+    if (!mounted || resolution == null) return;
+    setState(() {
+      _localResolution = resolution;
+    });
   }
 
   // This widget has been unmounted, so the State no longer has a context
@@ -2386,6 +2359,29 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     stateGlobal.setLastResolutionGroupValue(
         widget.id, pi.currentDisplay, value);
     if (value == null) return;
+
+    if (value == kFollowControllerResolutionValue) {
+      await bind.sessionSetFlutterOption(
+        sessionId: ffi.sessionId,
+        k: kOptionFollowControllerResolution,
+        v: 'Y',
+      );
+      final target = await ffiModel.applyFollowControllerResolution(
+        peerId: widget.id,
+        force: true,
+      );
+      if (target != null) {
+        _scheduleWindowAdjustAfterResolution(target.width, target.height);
+      }
+      return;
+    }
+
+    await bind.sessionSetFlutterOption(
+      sessionId: ffi.sessionId,
+      k: kOptionFollowControllerResolution,
+      v: 'N',
+    );
+    ffiModel.resetFollowControllerResolutionTracking();
 
     int? w;
     int? h;
@@ -2417,6 +2413,10 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       width: w,
       height: h,
     );
+    _scheduleWindowAdjustAfterResolution(w, h);
+  }
+
+  void _scheduleWindowAdjustAfterResolution(int w, int h) {
     Future.delayed(Duration(seconds: 3), () async {
       final rect = ffiModel.rect;
       if (rect == null) {
@@ -2452,8 +2452,21 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     return Offstage(
       offstage: !showOriginalBtn,
       child: MenuButton(
-        onPressed: () =>
-            _changeResolution(display.originalWidth, display.originalHeight),
+        onPressed: () async {
+          await bind.sessionSetFlutterOption(
+            sessionId: ffi.sessionId,
+            k: kOptionFollowControllerResolution,
+            v: 'N',
+          );
+          ffiModel.resetFollowControllerResolutionTracking();
+          stateGlobal.setLastResolutionGroupValue(
+            widget.id,
+            pi.currentDisplay,
+            '${display.originalWidth}x${display.originalHeight}',
+          );
+          await _changeResolution(
+              display.originalWidth, display.originalHeight);
+        },
         ffi: widget.ffi,
         child: Text(
             '${translate('resolution_original_tip')} ${display.originalWidth}x${display.originalHeight}'),
@@ -2461,21 +2474,18 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     );
   }
 
-  Widget _FitLocalResolutionMenuButton(
-      BuildContext context, bool showFitLocalBtn) {
-    return Offstage(
-      offstage: !showFitLocalBtn,
-      child: MenuButton(
-        onPressed: () {
-          final resolution = _getBestFitResolution();
-          if (resolution != null) {
-            _changeResolution(resolution.width, resolution.height);
-          }
-        },
-        ffi: widget.ffi,
-        child: Text(
-            '${translate('resolution_fit_local_tip')} ${_localResolution?.width ?? 0}x${_localResolution?.height ?? 0}'),
-      ),
+  Widget _FollowControllerResolutionMenuButton(BuildContext context) {
+    final target = _getBestFitResolution();
+    final hint = target ?? _localResolution;
+    final label = hint != null
+        ? '${translate('resolution_follow_controller_tip')} ${hint.width}x${hint.height}'
+        : translate('resolution_follow_controller_tip');
+    return RdoMenuButton<String>(
+      value: kFollowControllerResolutionValue,
+      groupValue: _groupValue,
+      onChanged: hint != null ? (String? value) => _onChanged(value) : null,
+      ffi: widget.ffi,
+      child: Text(label),
     );
   }
 
@@ -2531,36 +2541,11 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
           child: Text('${e.width}x${e.height}')))
       .toList();
 
-  Resolution? _getBestFitResolution() {
-    if (_localResolution == null) {
-      return null;
-    }
-
-    if (ffiModel.isVirtualDisplayResolution) {
-      return _localResolution!;
-    }
-
-    for (final r in resolutions) {
-      if (r.width == _localResolution!.width &&
-          r.height == _localResolution!.height) {
-        return r;
-      }
-    }
-
-    return null;
-  }
-
-  bool _isRemoteResolutionFitLocal() {
-    if (_localResolution == null) {
-      return true;
-    }
-    final bestFitResolution = _getBestFitResolution();
-    if (bestFitResolution == null) {
-      return true;
-    }
-    return bestFitResolution.width == rect?.width.toInt() &&
-        bestFitResolution.height == rect?.height.toInt();
-  }
+  Resolution? _getBestFitResolution() => selectFollowControllerResolution(
+        controllerResolution: _localResolution,
+        supportedResolutions: resolutions,
+        isVirtualDisplay: ffiModel.isVirtualDisplayResolution,
+      );
 }
 
 class _KeyboardMenu extends StatelessWidget {

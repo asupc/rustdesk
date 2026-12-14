@@ -181,17 +181,19 @@ class AccountSyncModel {
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return null;
     try {
-      final resp = await http.post(
-        Uri.parse('$baseUrl/api/account/same-account-ticket'),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({
-          'target_peer_id': cleanTarget,
-          'requester_peer_id': myId,
-        }),
-      );
+      final resp = await http
+          .post(
+            Uri.parse('$baseUrl/api/account/same-account-ticket'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({
+              'target_peer_id': cleanTarget,
+              'requester_peer_id': myId,
+            }),
+          )
+          .timeout(const Duration(seconds: 4));
       if (resp.statusCode == 401) {
         await _clearLocalSession();
         return null;
@@ -215,15 +217,7 @@ class AccountSyncModel {
       showToast('不能远程连接本机');
       return;
     }
-    String? password;
-    if (isLoggedIn) {
-      final ticket = await requestSameAccountTicket(cleanId);
-      if (ticket != null && ticket.isNotEmpty) {
-        password = '$kSameAccountTicketPrefix$ticket';
-      }
-    }
-    if (!context.mounted) return;
-    await connect(context, cleanId, password: password);
+    await connect(context, cleanId);
   }
 
   Future<String?> login(String user, String password) async {

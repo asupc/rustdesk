@@ -123,6 +123,7 @@ class _RemotePageState extends State<RemotePage>
   // Debounce timer for pointer lock center updates during window events.
   // Uses kDefaultPointerLockCenterThrottleMs from consts.dart for the duration.
   Timer? _pointerLockCenterDebounceTimer;
+  Timer? _followResolutionDebounceTimer;
 
   // We need `_instanceIdOnEnterOrLeaveImage4Toolbar` together with `_onEnterOrLeaveImage4Toolbar`
   // to identify the toolbar instance and its callback function.
@@ -151,10 +152,10 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    WidgetsBinding.instance.addObserver(this);
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
-      WidgetsBinding.instance.addObserver(this);
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
@@ -572,6 +573,7 @@ class _RemotePageState extends State<RemotePage>
     WakelockManager.enable(_uniqueKey);
     // Update pointer lock center when window is restored
     _updatePointerLockCenterIfNeeded();
+    _scheduleFollowControllerResolutionSync();
   }
 
   // When the window is unminimized, onWindowMaximize or onWindowRestore can be called when the old state was maximized or not.
@@ -581,6 +583,7 @@ class _RemotePageState extends State<RemotePage>
     WakelockManager.enable(_uniqueKey);
     // Update pointer lock center when window is maximized
     _updatePointerLockCenterIfNeeded();
+    _scheduleFollowControllerResolutionSync();
   }
 
   @override
@@ -588,6 +591,7 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowResize();
     // Update pointer lock center when window is resized
     _updatePointerLockCenterIfNeeded();
+    _scheduleFollowControllerResolutionSync();
   }
 
   @override
@@ -595,6 +599,31 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowMove();
     // Update pointer lock center when window is moved
     _updatePointerLockCenterIfNeeded();
+    _scheduleFollowControllerResolutionSync();
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    _scheduleFollowControllerResolutionSync();
+  }
+
+  void _scheduleFollowControllerResolutionSync() {
+    _followResolutionDebounceTimer?.cancel();
+    _followResolutionDebounceTimer = Timer(
+      const Duration(milliseconds: 450),
+      () {
+        if (!mounted ||
+            _ffi.connType != ConnType.defaultConn ||
+            !_isSelectedTab ||
+            _ffi.ffiModel.pi.isSet.isFalse) {
+          return;
+        }
+        unawaited(_ffi.ffiModel.applyFollowControllerResolution(
+          peerId: widget.id,
+        ));
+      },
+    );
   }
 
   /// Update pointer lock center with debouncing to avoid excessive updates
@@ -661,8 +690,10 @@ class _RemotePageState extends State<RemotePage>
         _releaseMacOSRemoteInput();
       }
       _tabStateSubscription?.cancel();
-      WidgetsBinding.instance.removeObserver(this);
     }
+    WidgetsBinding.instance.removeObserver(this);
+    _followResolutionDebounceTimer?.cancel();
+    _followResolutionDebounceTimer = null;
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");
 
