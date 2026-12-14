@@ -842,10 +842,16 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::CmErr(e) => {
-                            if e != "expected" {
+                            if should_close_on_cm_err(conn.authorized, &e) {
                                 // cm closed before connection
                                 conn.on_close(&format!("connection manager error: {}", e), false).await;
                                 break;
+                            } else if e != "expected" {
+                                log::warn!(
+                                    "#{} Ignore connection manager error on authorized session: {}",
+                                    conn.inner.id(),
+                                    e
+                                );
                             }
                         }
                         ipc::Data::ChatMessage{text} => {
@@ -1452,8 +1458,10 @@ impl Connection<'_> {
                                 bail!("Connection manager window closed");
                             }
                             ipc::Data::CmErr(e) => {
-                                log::error!("Connection manager error: {e}");
-                                bail!("{e}");
+                                log::warn!(
+                                    "#{} Ignore connection manager error on authorized port forward: {e}",
+                                    self.inner.id()
+                                );
                             }
                             _ => {}
                         }
@@ -2691,15 +2699,8 @@ impl Connection<'_> {
             return false;
         }
         let url = format!("{}/api/account/verify-same-account-ticket", api_base);
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("Failed to build HTTP client for same-account ticket: {}", e);
-                return false;
-            }
+        let Some(client) = same_account_verify_http_client() else {
+            return false;
         };
         let payload = serde_json::json!({
             "ticket": ticket.trim(),
@@ -6733,6 +6734,30 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     false
 }
 
+fn same_account_verify_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(5))
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .build()
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!("Failed to build HTTP client for same-account ticket: {}", e);
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+pub(crate) fn should_close_on_cm_err(authorized: bool, err: &str) -> bool {
+    !authorized && err != "expected"
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
@@ -6743,6 +6768,9 @@ async fn start_ipc(
     use hbb_common::anyhow::anyhow;
 
     loop {
+        if rx_to_cm.is_closed() {
+            bail!("expected");
+        }
         if !crate::platform::is_prelogin() {
             break;
         }
@@ -6788,7 +6816,10 @@ async fn start_ipc(
                 .unwrap()
                 .push(crate::run_me(args)?);
         }
-        for _ in 0..20 {
+        for _ in 0..50 {
+            if rx_to_cm.is_closed() {
+                bail!("expected");
+            }
             sleep(0.3).await;
             if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
                 stream = Some(s);
@@ -8347,5 +8378,19 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    #[test]
+    fn should_close_on_cm_err_keeps_authorized_sessions_alive() {
+        assert!(!super::should_close_on_cm_err(
+            true,
+            "Failed to connect to connection manager"
+        ));
+        assert!(!super::should_close_on_cm_err(true, "broken pipe"));
+        assert!(!super::should_close_on_cm_err(false, "expected"));
+        assert!(super::should_close_on_cm_err(
+            false,
+            "Failed to connect to connection manager"
+        ));
     }
 }

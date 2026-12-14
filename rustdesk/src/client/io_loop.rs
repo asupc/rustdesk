@@ -104,6 +104,15 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    prefetched_ticket: Option<tokio::task::JoinHandle<Option<String>>>,
+}
+
+impl<T: InvokeUiSession> Drop for Remote<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.prefetched_ticket.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -158,6 +167,7 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            prefetched_ticket: None,
         }
     }
 
@@ -194,6 +204,35 @@ impl<T: InvokeUiSession> Remote<T> {
         } else {
             ConnType::default()
         };
+
+        let should_prefetch_ticket = {
+            let lc = self.handler.lc.read().unwrap();
+            let has_session_password = lc.has_session_password();
+            let skips_saved_password = lc.skips_saved_password();
+            let has_switch_uuid = lc.has_switch_uuid();
+            let has_shared_password = lc.has_shared_password();
+            let has_access_token = !LocalConfig::get_option("access_token").trim().is_empty();
+            crate::ui_session_interface::should_prefetch_same_account_ticket(
+                &self.handler.password,
+                self.handler.initial_ticket_used.load(Ordering::SeqCst),
+                has_session_password,
+                skips_saved_password,
+                has_switch_uuid,
+                has_shared_password,
+                has_access_token,
+                &self.handler.get_id(),
+                &config::Config::get_id(),
+            )
+        };
+        if let Some(old) = self.prefetched_ticket.take() {
+            old.abort();
+        }
+        if should_prefetch_ticket {
+            let target_id = self.handler.get_id();
+            self.prefetched_ticket = Some(tokio::spawn(async move {
+                crate::client::request_same_account_ticket(&target_id).await
+            }));
+        }
 
         match Client::start(
             &self.handler.get_id(),
@@ -1750,16 +1789,34 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
-                    if !self
-                        .handler
-                        .handle_hash(
-                            &self.handler.password.clone(),
+                    let ok = if let Some(handle) = self.prefetched_ticket.take() {
+                        let resolved_pass = match handle.await {
+                            Ok(Some(ticket)) => {
+                                self.handler.initial_ticket_used.store(true, Ordering::SeqCst);
+                                format!("{}{}", crate::client::SAME_ACCOUNT_TICKET_PREFIX, ticket)
+                            }
+                            _ => String::new(),
+                        };
+                        crate::client::handle_hash(
+                            self.handler.lc.clone(),
+                            &resolved_pass,
                             hash,
+                            &self.handler,
                             &mut self.trusted_device,
                             peer,
                         )
                         .await
-                    {
+                    } else {
+                        self.handler
+                            .handle_hash(
+                                &self.handler.password.clone(),
+                                hash,
+                                &mut self.trusted_device,
+                                peer,
+                            )
+                            .await
+                    };
+                    if !ok {
                         return false;
                     }
                 }

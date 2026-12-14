@@ -181,6 +181,32 @@ pub(crate) fn resolve_account_api_base() -> String {
     )
 }
 
+const PUNCH_ATTEMPT_TIMEOUTS_MS: &[u64] = &[800, 1600, 3000, 6000];
+
+pub(crate) fn punch_attempt_timeouts_ms() -> &'static [u64] {
+    PUNCH_ATTEMPT_TIMEOUTS_MS
+}
+
+fn same_account_ticket_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(3))
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .build()
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!("Failed to build HTTP client for same-account ticket: {}", e);
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 pub(crate) async fn request_same_account_ticket(target_peer_id: &str) -> Option<String> {
     let access_token = LocalConfig::get_option("access_token");
     let access_token = access_token.trim();
@@ -196,16 +222,7 @@ pub(crate) async fn request_same_account_ticket(target_peer_id: &str) -> Option<
         return None;
     }
     let url = format!("{}/api/account/same-account-ticket", api_base);
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("Failed to build HTTP client for same-account ticket: {}", e);
-            return None;
-        }
-    };
+    let client = same_account_ticket_http_client()?;
     let payload = serde_json::json!({
         "target_peer_id": target,
         "requester_peer_id": strip_peer_server_suffix(&Config::get_id()),
@@ -1120,7 +1137,10 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
-        'punch_attempts: for i in 1..=3 {
+        'punch_attempts: for (idx, &attempt_timeout_ms) in
+            punch_attempt_timeouts_ms().iter().enumerate()
+        {
+            let i = idx + 1;
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
@@ -1130,7 +1150,7 @@ impl Client {
             );
             socket.send(&msg_out).await?;
             // below timeout should not bigger than hbbs's connection timeout.
-            let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
+            let attempt_deadline = Instant::now() + Duration::from_millis(attempt_timeout_ms);
             loop {
                 let remaining = attempt_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -3145,6 +3165,24 @@ impl Deref for LoginConfigHandler {
 impl LoginConfigHandler {
     pub(crate) fn set_hash(&mut self, hash: Hash) {
         self.hash = hash;
+    }
+
+    pub(crate) fn has_session_password(&self) -> bool {
+        !self.password.is_empty()
+    }
+
+    pub(crate) fn has_switch_uuid(&self) -> bool {
+        self.switch_uuid
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn has_shared_password(&self) -> bool {
+        self.shared_password
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
     }
 
     /// Initialize the login config handler.
@@ -6331,5 +6369,16 @@ mod uu_client_tests {
             ),
             "rustdesk.678120.cn"
         );
+    }
+
+    #[test]
+    fn punch_attempt_backoff_starts_fast_and_covers_hbbs_window() {
+        let timeouts = punch_attempt_timeouts_ms();
+        assert!(!timeouts.is_empty());
+        assert!(timeouts[0] <= 1000);
+        for pair in timeouts.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+        assert!(timeouts.iter().sum::<u64>() >= 10_000);
     }
 }
