@@ -1188,7 +1188,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                         refreshAccountDevices(true);
                         syncAccountKeymaps(false);
                     })
-                    .setNeutralButton("退出登录", (d, w) -> logoutAccount())
+                    .setNeutralButton("退出登录", (d, w) -> confirmLogoutAccount())
                     .setNegativeButton("修改登录密码", (d, w) -> showChangePasswordDialog())
                     .show();
             return;
@@ -1436,6 +1436,20 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     @Override public void removeSyncedDevice(String peerId) {
         if (!isAccountLoggedIn()) return;
+        String displayName = syncedNames.get(peerId);
+        String label = (displayName != null && !displayName.trim().isEmpty())
+                ? "「" + displayName.trim() + "」（ID " + peerId + "）"
+                : "设备 ID " + peerId;
+        new AlertDialog.Builder(this)
+                .setTitle("确认移除设备")
+                .setMessage("确定要将" + label + "从账号同步列表中移除吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认移除", (d, w) -> performRemoveSyncedDevice(peerId))
+                .show();
+    }
+
+    private void performRemoveSyncedDevice(String peerId) {
+        if (!isAccountLoggedIn()) return;
         String baseUrl = resolveApiBaseUrl();
         if (baseUrl == null) return;
         String token = accountToken;
@@ -1456,6 +1470,15 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 }
             });
         });
+    }
+
+    private void confirmLogoutAccount() {
+        new AlertDialog.Builder(this)
+                .setTitle("确认退出账号")
+                .setMessage("退出后将停止多端设备列表同步，仍可免登录使用自建中转服务。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认退出", (d, w) -> logoutAccount())
+                .show();
     }
 
     private void logoutAccount() {

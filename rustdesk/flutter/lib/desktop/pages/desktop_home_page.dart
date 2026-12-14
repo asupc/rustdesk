@@ -354,7 +354,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                   Icons.refresh,
                                   color: refreshHover.value
                                       ? textColor
-                                      : Color(0xFFDDDDDD),
+                                      : UuPalette.of(context).secondary,
                                   size: 22,
                                 ))),
                           ),
@@ -369,7 +369,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                 Icons.edit,
                                 color: editHover.value
                                     ? textColor
-                                    : Color(0xFFDDDDDD),
+                                    : UuPalette.of(context).secondary,
                                 size: 22,
                               ).marginOnly(right: 8, top: 4),
                             ),
@@ -1064,17 +1064,15 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
                   spacing: 4,
                   children: rules.map((e) {
                     var checked = e.validate(rxPass.value.trim());
+                    final p = UuPalette.of(context);
                     return Chip(
                         label: Text(
                           e.name,
                           style: TextStyle(
-                              color: checked
-                                  ? const Color(0xFF0A9471)
-                                  : Color.fromARGB(255, 198, 86, 157)),
+                              color: checked ? p.success : p.error),
                         ),
-                        backgroundColor: checked
-                            ? const Color(0xFFD0F7ED)
-                            : Color.fromARGB(255, 247, 205, 232));
+                        backgroundColor:
+                            checked ? p.successTint : p.errorTint);
                   }).toList(),
                 ))
           ],
