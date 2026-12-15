@@ -519,7 +519,24 @@ class AccountSyncModel {
         }
       }
     }
-    devices.assignAll(parsed);
+    if (!_sameDevices(parsed)) devices.value = parsed;
+  }
+
+  bool _sameDevices(List<SyncedDevice> parsed) {
+    if (devices.length != parsed.length) return false;
+    for (var i = 0; i < parsed.length; i++) {
+      final a = devices[i];
+      final b = parsed[i];
+      if (a.id != b.id ||
+          a.deviceName != b.deviceName ||
+          a.platform != b.platform ||
+          a.hostname != b.hostname ||
+          a.username != b.username ||
+          a.online != b.online ||
+          a.allowSameAccountPasswordless != b.allowSameAccountPasswordless ||
+          a.updatedAt != b.updatedAt) return false;
+    }
+    return true;
   }
 
   Map<String, dynamic> _decodeJsonMap(http.Response resp) {

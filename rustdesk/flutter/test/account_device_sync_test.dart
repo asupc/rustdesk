@@ -258,6 +258,21 @@ void main() {
     await dialog;
   });
 
+  test('设备列表内容相同时不重复通知，改名后仍更新', () async {
+    final model = gFFI.accountSyncModel;
+    expect(await model.login('test-user', 'test-password'), isNull);
+    expect(await model.refreshDevices(), isNull);
+    final titles = <String>[];
+    final subscription = model.devices.listen(
+        (items) => titles.add(items.map((d) => d.displayTitle).join(',')));
+    addTearDown(subscription.cancel);
+    expect(await model.refreshDevices(), isNull);
+    binding.deviceName = 'Home PC';
+    expect(await model.refreshDevices(), isNull);
+    await Future<void>.delayed(Duration.zero);
+    expect(titles, ['Home PC']);
+  });
+
   test('account login and remark save use the account API', () async {
     final model = gFFI.accountSyncModel;
     expect(await model.login('test-user', 'test-password'), isNull);
