@@ -1162,9 +1162,15 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         return new ArrayList<>(merged);
     }
 
+    private void refreshHomeAccountState() {
+        if (home != null) {
+            home.setAccountState(isAccountLoggedIn() ? accountUsername : "", syncedOrder.size(), accountSyncing);
+        }
+    }
+
     private void refreshHomeDeviceList() {
         if (home == null) return;
-        home.setAccountState(isAccountLoggedIn() ? accountUsername : "", syncedOrder.size(), accountSyncing);
+        refreshHomeAccountState();
         home.setSyncedPeerIds(new LinkedHashSet<>(syncedOrder));
         home.setPasswordlessPeerIds(new LinkedHashSet<>(passwordlessPeerIds));
         home.setRecentPeers(mergedPeers(), this::readPeerName);
@@ -1327,7 +1333,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         if (baseUrl == null) return;
         String token = accountToken;
         accountSyncing = true;
-        refreshHomeDeviceList();
+        refreshHomeAccountState();
         accountTasks.submit(() -> {
             AccountSyncClient.DeviceListResult result = AccountSyncClient.fetchDevices(baseUrl, token);
             runOnUiThread(() -> {
@@ -1339,7 +1345,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                     return;
                 }
                 if (!result.ok()) {
-                    refreshHomeDeviceList();
+                    refreshHomeAccountState();
                     if (showToastOnResult) toast(result.error());
                     return;
                 }

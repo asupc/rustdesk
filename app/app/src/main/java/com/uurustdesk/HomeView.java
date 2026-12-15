@@ -384,23 +384,27 @@ public final class HomeView extends LinearLayout {
     void markPeerStatusesChecking() {
         for (Map.Entry<String, PeerItem> entry : peerItems.entrySet()) {
             NativeSession.PeerStatus status = peerStatuses.get(entry.getKey());
-            if (status != NativeSession.PeerStatus.ONLINE && status != NativeSession.PeerStatus.OFFLINE) {
+            if (status == null || status == NativeSession.PeerStatus.UNKNOWN) {
                 peerStatuses.put(entry.getKey(), NativeSession.PeerStatus.CHECKING);
-                updatePeerStatus(entry.getKey(), entry.getValue());
+                updatePeerStatus(NativeSession.PeerStatus.CHECKING, entry.getValue());
             }
         }
     }
 
     void setPeerStatuses(Map<String, NativeSession.PeerStatus> statuses) {
+        for (Map.Entry<String, PeerItem> entry : peerItems.entrySet()) {
+            String id = entry.getKey();
+            NativeSession.PeerStatus next = statuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN);
+            if (next != peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN)) {
+                updatePeerStatus(next, entry.getValue());
+            }
+        }
         peerStatuses.clear();
         peerStatuses.putAll(statuses);
-        for (Map.Entry<String, PeerItem> entry : peerItems.entrySet()) {
-            updatePeerStatus(entry.getKey(), entry.getValue());
-        }
     }
 
-    private void updatePeerStatus(String id, PeerItem item) {
-        BadgeStyle style = switch (peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN)) {
+    private void updatePeerStatus(NativeSession.PeerStatus status, PeerItem item) {
+        BadgeStyle style = switch (status) {
             case ONLINE -> new BadgeStyle("在线", "在线", SUCCESS, SUCCESS_TINT);
             case OFFLINE -> new BadgeStyle("离线", "离线", SECONDARY, NEUTRAL_TINT);
             case CHECKING -> new BadgeStyle("检测中", "正在检测在线状态", BLUE, TINT);
@@ -490,7 +494,7 @@ public final class HomeView extends LinearLayout {
         PeerItem peerItem = new PeerItem(item, badge,
                 "连接设备 " + (hasName ? deviceName + "，设备 ID " + id : id));
         peerItems.put(id, peerItem);
-        updatePeerStatus(id, peerItem);
+        updatePeerStatus(peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN), peerItem);
         item.setOnClickListener(view -> actions.connect(id));
         item.setOnLongClickListener(anchor -> {
             PopupMenu menu = new PopupMenu(getContext(), anchor, Gravity.END);
