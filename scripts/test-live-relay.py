@@ -1,4 +1,4 @@
-"""Exercise a configured server through hbbs, hbbr, encrypted login and video.
+﻿"""Exercise a configured server through hbbs, hbbr, encrypted login and video.
 
 Requires Python 3.11+, PyNaCl and grpcio-tools. Example:
   python scripts/test-live-relay.py --target-id 123456789
@@ -54,7 +54,7 @@ def send(stream, payload):
 
 
 class FrameProbe:
-    """Accumulate VP8/VP9 packets and decode the newest complete picture."""
+    """累积 VP8、VP9 或 H.265 数据，在内存中解码最新完整画面。"""
 
     MAX_BYTES = 16 * 1024 * 1024
     PROBE_INTERVAL = 0.5
@@ -95,19 +95,26 @@ class FrameProbe:
         self.last_attempt = now
         return self._decode()
 
-    def _decode(self):
+    def _ivf(self):
         fourcc = b'VP90' if self.codec == 'vp9s' else b'VP80'
         ivf = bytearray(struct.pack('<4sHH4sHHIIII', b'DKIF', 0, 32, fourcc,
                                     self.width, self.height, 1, 1, len(self.frames), 0))
         for i, data in enumerate(self.frames):
             ivf.extend(struct.pack('<IQ', len(data), i + 1))
             ivf.extend(data)
+        return bytes(ivf)
+
+    def _decode(self):
+        if self.codec == 'h265s':
+            fmt, payload = 'hevc', b''.join(self.frames)
+        else:
+            fmt, payload = 'ivf', self._ivf()
         try:
             result = subprocess.run(
-                ['ffmpeg', '-v', 'error', '-f', 'ivf', '-i', 'pipe:0',
+                ['ffmpeg', '-v', 'error', '-f', fmt, '-i', 'pipe:0',
                  '-vf', f'scale={self.WIDTH}:{self.HEIGHT}', '-pix_fmt', 'gray',
                  '-f', 'rawvideo', 'pipe:1'],
-                input=bytes(ivf), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 timeout=10, check=False)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -350,7 +357,7 @@ def run(args, rv, msg):
                     report("video_frame", received=True, codec=codec,
                            bytes=message.video_frame.ByteSize())
                     if args.probe_frame:
-                        if codec in ("vp8s", "vp9s"):
+                        if codec in ("vp8s", "vp9s", "h265s"):
                             display_idx = message.video_frame.display
                             if display_idx >= len(info.displays):
                                 raise RuntimeError(
@@ -390,7 +397,7 @@ def run(args, rv, msg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-id", required=True)
-    parser.add_argument('--probe-frame', action='store_true', help='Decode the first VP8/VP9 frame in memory using ffmpeg')
+    parser.add_argument('--probe-frame', action='store_true', help='Decode the first VP8/VP9/H.265 frame in memory using ffmpeg')
     parser.add_argument('--wait-content', action='store_true',
                         help='With --probe-frame, keep waiting for a non-uniform decoded frame for up to 12 seconds')
     parser.add_argument('--inspect', action='store_true', help='Print peer display and Windows session info, then exit')
