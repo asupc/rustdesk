@@ -430,6 +430,8 @@ pub(super) struct CapturerInfo {
     pub height: usize,
     pub ndisplay: usize,
     pub current: usize,
+    #[cfg(windows)]
+    pub is_headless: bool,
     pub privacy_mode_id: i32,
     pub _capturer_privacy_mode_id: i32,
     pub capturer: Box<dyn TraitCapturer>,
@@ -460,6 +462,30 @@ fn get_capturer_monitor(
         }
     }
 
+    #[cfg(windows)]
+    let mut displays = {
+        if crate::server::display_service::headless_display_needed() {
+            crate::server::display_service::try_ensure_headless_display();
+        }
+        match crate::server::display_service::try_get_displays() {
+            Ok(displays) if !displays.is_empty() => displays,
+            Ok(displays) => {
+                if crate::server::display_service::try_ensure_headless_display() {
+                    crate::server::display_service::try_get_displays()?
+                } else {
+                    displays
+                }
+            }
+            Err(err) => {
+                if crate::server::display_service::try_ensure_headless_display() {
+                    crate::server::display_service::try_get_displays()?
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+    #[cfg(not(windows))]
     let mut displays = Display::all()?;
     let ndisplay = displays.len();
     if ndisplay <= current {
@@ -484,6 +510,8 @@ fn get_capturer_monitor(
 
     let (origin, width, height) = (display.origin(), display.width(), display.height());
     let name = display.name();
+    #[cfg(windows)]
+    let is_headless = crate::server::display_service::is_headless_virtual_display(&display);
     log::debug!(
         "#displays={}, current={}, origin: {:?}, width={}, height={}, cpus={}/{}, name:{}",
         ndisplay,
@@ -537,6 +565,8 @@ fn get_capturer_monitor(
         height,
         ndisplay,
         current,
+        #[cfg(windows)]
+        is_headless,
         privacy_mode_id,
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
         capturer,
@@ -578,6 +608,8 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         height,
         ndisplay: ncamera,
         current,
+        #[cfg(windows)]
+        is_headless: false,
         privacy_mode_id,
         _capturer_privacy_mode_id: privacy_mode_id,
         capturer,
@@ -622,6 +654,14 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(windows)]
     let last_portable_service_running = crate::portable_service::client::running();
+    #[cfg(windows)]
+    if vs.source.is_monitor() && !last_portable_service_running {
+        crate::platform::try_change_desktop();
+        if crate::platform::windows::desktop_changed() {
+            crate::portable_service::client::recover_on_desktop_change();
+            bail!("Desktop changed");
+        }
+    }
     #[cfg(not(windows))]
     let last_portable_service_running = false;
 
@@ -715,7 +755,15 @@ fn run(vs: VideoService) -> ResultType<()> {
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
-    let mut try_gdi = 1;
+    let mut first_dxgi_frame = true;
+    #[cfg(windows)]
+    let mut dxgi_would_block_count = 0u32;
+    #[cfg(windows)]
+    const HEADLESS_SWITCH_COOLDOWN: Duration = Duration::from_secs(5);
+    #[cfg(windows)]
+    let mut headless_would_block_count = 0u32;
+    #[cfg(windows)]
+    let mut last_headless_switch_attempt: Option<Instant> = None;
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -806,6 +854,20 @@ fn run(vs: VideoService) -> ResultType<()> {
         let now = time::Instant::now();
         if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
             last_check_displays = now;
+            #[cfg(windows)]
+            if display_idx == 0
+                && !c.is_headless
+                && last_headless_switch_attempt
+                    .map_or(true, |t| t.elapsed() >= HEADLESS_SWITCH_COOLDOWN)
+                && crate::server::display_service::headless_display_needed()
+            {
+                if crate::server::display_service::try_ensure_headless_display() {
+                    log::info!("Headless display required, switch capture to virtual display");
+                    try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
+                    bail!("SWITCH");
+                }
+                last_headless_switch_attempt = Some(Instant::now());
+            }
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
@@ -887,11 +949,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 #[cfg(windows)]
                 {
-                    #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
+                    dxgi_would_block_count = 0;
+                    headless_would_block_count = 0;
+                    if !c.is_gdi() && first_dxgi_frame {
+                        #[cfg(feature = "vram")]
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
+                        first_dxgi_frame = false;
                     }
-                    try_gdi = 0;
                 }
                 Ok(())
             }
@@ -905,13 +969,36 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
                     .unwrap_or(true)
                 {
-                    if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 {
-                            c.set_gdi();
-                            try_gdi = 0;
-                            log::info!("No image, fall back to gdi");
+                    if vs.source.is_monitor() && display_idx == 0 && !c.is_headless {
+                        headless_would_block_count = headless_would_block_count.saturating_add(1);
+                        if headless_would_block_count > 3 {
+                            headless_would_block_count = 0;
+                            if last_headless_switch_attempt
+                                .map_or(true, |t| t.elapsed() >= HEADLESS_SWITCH_COOLDOWN)
+                            {
+                                if crate::server::display_service::try_ensure_headless_display() {
+                                    log::info!("No image, switch to headless virtual display");
+                                    try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
+                                    bail!("SWITCH");
+                                }
+                                last_headless_switch_attempt = Some(Instant::now());
+                            }
                         }
-                        try_gdi += 1;
+                    }
+                    if !c.is_gdi() {
+                        dxgi_would_block_count = dxgi_would_block_count.saturating_add(1);
+                        if dxgi_would_block_count > 3 {
+                            dxgi_would_block_count = 0;
+                            c.set_gdi();
+                            if c.is_gdi() {
+                                log::info!("No image, fall back to gdi");
+                            } else {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(10), warn,
+                                    "No image, failed to create gdi capturer"
+                                );
+                            }
+                        }
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -979,6 +1066,15 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                 #[cfg(windows)]
                 if !c.is_gdi() {
+                    if vs.source.is_monitor()
+                        && display_idx == 0
+                        && !c.is_headless
+                        && crate::server::display_service::try_ensure_headless_display()
+                    {
+                        log::info!("Capture failed, switch to headless virtual display: {:?}", err);
+                        try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
+                        bail!("SWITCH");
+                    }
                     if err.kind() == ConnectionReset {
                         if let Some(attempt) = recovery_attempt {
                             log::debug!(
@@ -995,6 +1091,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                     c.set_gdi();
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
+                }
+                #[cfg(windows)]
+                if vs.source.is_monitor()
+                    && display_idx == 0
+                    && !c.is_headless
+                    && crate::server::display_service::try_ensure_headless_display()
+                {
+                    log::info!("Capture failed, switch to headless virtual display: {:?}", err);
+                    try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
+                    bail!("SWITCH");
                 }
                 return Err(err.into());
             }

@@ -490,6 +490,12 @@ pub mod server {
                 let current_display = (*para).current_display;
                 let timeout_ms = (*para).timeout_ms;
                 if c.is_none() {
+                    // Bind to the input desktop before allocating desktop-bound resources.
+                    crate::platform::try_change_desktop();
+                    if crate::platform::windows::desktop_changed() {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
                     let Ok(mut displays) = display_service::try_get_displays() else {
                         log::error!("Failed to get displays");
                         *EXIT.lock().unwrap() = true;
@@ -590,22 +596,25 @@ pub mod server {
                     },
                     Some(Err(e)) => {
                         if crate::platform::windows::desktop_changed() {
-                            crate::platform::try_change_desktop();
                             c = None;
+                            dxgi_failed_times = 0;
                             std::thread::sleep(spf);
                             continue;
                         }
                         if e.kind() != std::io::ErrorKind::WouldBlock {
                             // DXGI_ERROR_INVALID_CALL after each success on Microsoft GPU driver
-                            // log::error!("capture frame failed: {:?}", e);
-                            if c.as_ref().map(|c| c.is_gdi()) == Some(false) {
-                                // nog gdi
+                            let gdi = c.as_ref().is_some_and(|cap| cap.is_gdi());
+                            if !gdi {
                                 dxgi_failed_times += 1;
                             }
-                            if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
+                            if gdi || dxgi_failed_times > MAX_DXGI_FAIL_TIME {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(10), warn,
+                                    "Recreating portable capturer (gdi={}): {}", gdi, e
+                                );
                                 c = None;
                                 shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(FALSE));
-                                std::thread::sleep(spf);
+                                std::thread::sleep(Duration::from_millis(200));
                             }
                         } else {
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
@@ -768,6 +777,32 @@ pub mod client {
         Logon(String, String),
     }
 
+    pub(super) fn recovery_due(last_attempt: Option<Duration>, starting: bool, running: bool) -> bool {
+        !starting && !running && last_attempt.map_or(true, |age| age >= PORTABLE_SERVICE_STARTUP_TIMEOUT)
+    }
+
+    pub(crate) fn recover_on_desktop_change() {
+        static LAST_ATTEMPT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = LAST_ATTEMPT.lock().unwrap();
+        let starting = *STARTING.lock().unwrap();
+        if !recovery_due(last.map(|t| t.elapsed()), starting, running()) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        drop(last);
+        // Never prompt for elevation in response to an incoming connection.
+        if crate::platform::is_installed() || crate::platform::is_root() {
+            return;
+        }
+        if !crate::platform::is_elevated(None).unwrap_or(false) {
+            log::warn!("Input desktop unavailable; start the portable app as administrator before locking Windows");
+            return;
+        }
+        if let Err(e) = start_portable_service(StartPara::Direct) {
+            log::warn!("Portable capture recovery failed: {e}");
+        }
+    }
+
     fn has_running_portable_service_process() -> bool {
         let app_exe = format!("{}.exe", crate::get_app_name().to_lowercase());
         !crate::platform::get_pids_of_process_with_first_arg(&app_exe, "--portable-service")
@@ -910,6 +945,10 @@ pub mod client {
             let mut max_pixel = 0;
             let align = 64;
             for d in displays {
+                // RDP custom sizes may not be listed by EnumDisplaySettings.
+                max_pixel = max_pixel.max(
+                    utils::align(d.width(), align) * utils::align(d.height(), align),
+                );
                 let resolutions = crate::platform::resolutions(&d.name());
                 for r in resolutions {
                     let pixel =
@@ -1460,6 +1499,16 @@ pub struct FrameInfo {
 #[cfg(test)]
 mod tests {
     use super::{is_valid_capture_frame_length, ADDR_CAPTURE_FRAME};
+
+    #[test]
+    fn portable_desktop_recovery_waits_for_pending_launch() {
+        use super::{client::recovery_due, Duration, PORTABLE_SERVICE_STARTUP_TIMEOUT};
+        assert!(recovery_due(None, false, false));
+        assert!(!recovery_due(None, true, false));
+        assert!(!recovery_due(None, false, true));
+        assert!(!recovery_due(Some(Duration::ZERO), false, false));
+        assert!(recovery_due(Some(PORTABLE_SERVICE_STARTUP_TIMEOUT), false, false));
+    }
 
     #[hbb_common::tokio::test(start_paused = true)]
     async fn portable_token_wait_allows_mapping_setup_only_for_a_pending_launch() {

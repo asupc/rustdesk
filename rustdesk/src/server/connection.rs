@@ -6897,6 +6897,9 @@ async fn start_ipc(
 fn try_activate_screen() {
     #[cfg(windows)]
     std::thread::spawn(|| {
+        if crate::platform::is_lid_closed() == Some(true) {
+            return;
+        }
         mouse_move_relative(-6, -6);
         std::thread::sleep(std::time::Duration::from_millis(30));
         mouse_move_relative(6, 6);
@@ -7348,13 +7351,22 @@ mod raii {
             }
         }
 
-        #[cfg(windows)]
         pub fn non_port_forward_conn_count() -> usize {
             AUTHED_CONNS
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|c| c.conn_type != AuthConnType::PortForward)
+                .count()
+        }
+
+        #[cfg(windows)]
+        pub fn remote_conn_count() -> usize {
+            AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.conn_type == AuthConnType::Remote)
                 .count()
         }
 
@@ -7462,7 +7474,7 @@ mod raii {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
                 #[cfg(windows)]
-                let _ = virtual_display_manager::reset_all();
+                display_service::reset_virtual_displays_for_disconnect();
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
                     wayland::try_close_portal_session();
@@ -7504,6 +7516,11 @@ mod raii {
             }
         }
     }
+}
+
+#[cfg(windows)]
+pub(super) fn active_remote_connection_count() -> usize {
+    raii::AuthedConnID::remote_conn_count()
 }
 
 // An empty whitelist allows everyone.

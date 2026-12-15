@@ -46,6 +46,25 @@ pub fn plug_in_headless() -> ResultType<()> {
     }
 }
 
+pub fn plug_out_headless() -> ResultType<()> {
+    match IDD_IMPL {
+        IDD_IMPL_RUSTDESK => {
+            rustdesk_idd::plug_out_headless();
+            Ok(())
+        }
+        IDD_IMPL_AMYUNI => amyuni_idd::plug_out_headless(),
+        _ => bail!("Unsupported virtual display implementation."),
+    }
+}
+
+pub fn is_headless_virtual_display(name: &str) -> bool {
+    match IDD_IMPL {
+        IDD_IMPL_RUSTDESK => rustdesk_idd::is_virtual_display(name),
+        IDD_IMPL_AMYUNI => amyuni_idd::is_my_display(name),
+        _ => false,
+    }
+}
+
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     if !crate::platform::windows::is_self_service_running() {
@@ -558,7 +577,9 @@ pub mod amyuni_idd {
         let now = Instant::now();
         let c1 = get_monitor_count();
         unsafe {
-            win_device::device_io_control(&INTERFACE_GUID, PLUG_MONITOR_IO_CONTROL_CDOE, &cmd, 0)?;
+            // The Amyuni driver requires a four-byte output buffer for this control code.
+            // Passing zero returns success on some driver versions without changing state.
+            win_device::device_io_control(&INTERFACE_GUID, PLUG_MONITOR_IO_CONTROL_CDOE, &cmd, 4)?;
         }
         if let Some(wait_timeout) = wait_timeout {
             while now.elapsed() < wait_timeout {
@@ -667,6 +688,18 @@ pub mod amyuni_idd {
             is_async || installed_now,
             Some(Duration::from_millis(3_000)),
         )
+    }
+
+    pub fn plug_out_headless() -> ResultType<()> {
+        let before = get_monitor_count();
+        if before == 0 {
+            return Ok(());
+        }
+        plug_monitor_(false, Some(Duration::from_secs(3)))?;
+        if get_monitor_count() >= before {
+            bail!("Virtual display is still attached after plug-out request.");
+        }
+        Ok(())
     }
 
     pub fn plug_in_monitor() -> ResultType<()> {
@@ -945,7 +978,7 @@ pub mod amyuni_idd {
         }
 
         for _i in 0..to_plug_out_count {
-            let _ = plug_monitor_(false, None);
+            let _ = plug_monitor_(false, Some(Duration::from_secs(1)));
         }
         Ok(())
     }
@@ -1038,6 +1071,7 @@ pub mod amyuni_idd {
                 });
             }
         }
+
     }
 }
 
@@ -1227,3 +1261,302 @@ mod windows {
         display_drivers
     }
 }
+
+mod headless_topology {
+    use super::*;
+    use hbb_common::log;
+    use std::time::{Duration, Instant};
+    use winapi::{
+        shared::minwindef::{DWORD, FALSE},
+        um::{
+            wingdi::{
+                DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
+                DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE, DM_PELSHEIGHT,
+                DM_PELSWIDTH, DM_POSITION,
+            },
+            winuser::{
+                ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+                CDS_NORESET, CDS_RESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, DISP_CHANGE_BADMODE,
+                DISP_CHANGE_SUCCESSFUL, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS,
+            },
+        },
+    };
+
+    const HEADLESS_DISPLAY_WIDTH: u32 = 1920;
+    const HEADLESS_DISPLAY_HEIGHT: u32 = 1080;
+
+    #[derive(Clone)]
+    struct SavedDisplayMode {
+        name: [u16; 32],
+        dm: DEVMODEW,
+        primary: bool,
+        virtual_display: bool,
+    }
+
+    pub struct HeadlessDisplayTopology {
+        displays: Vec<SavedDisplayMode>,
+    }
+
+    fn is_virtual_device(display: &DISPLAY_DEVICEW) -> bool {
+        let device_string: Vec<u16> = get_cur_device_string().encode_utf16().collect();
+        device_string.len() <= display.DeviceString.len()
+            && display.DeviceString[..device_string.len()] == device_string[..]
+    }
+
+    fn display_name(name: &[u16; 32]) -> String {
+        String::from_utf16(name)
+            .unwrap_or_default()
+            .trim_end_matches('\0')
+            .to_owned()
+    }
+
+    fn active_modes() -> Vec<SavedDisplayMode> {
+        let mut result = Vec::new();
+        let mut i = 0;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) } == FALSE {
+                break;
+            }
+            i += 1;
+            if dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0
+                || dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0
+            {
+                continue;
+            }
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+            dm.dmDriverExtra = 0;
+            let ok = unsafe {
+                EnumDisplaySettingsExW(
+                    dd.DeviceName.as_ptr(),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                    0,
+                ) != FALSE
+                    || EnumDisplaySettingsExW(
+                        dd.DeviceName.as_ptr(),
+                        ENUM_REGISTRY_SETTINGS,
+                        &mut dm,
+                        0,
+                    ) != FALSE
+            };
+            if !ok {
+                continue;
+            }
+            result.push(SavedDisplayMode {
+                name: dd.DeviceName,
+                dm,
+                primary: dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0,
+                virtual_display: is_virtual_device(&dd),
+            });
+        }
+        result
+    }
+
+    fn apply_mode(display: &SavedDisplayMode, mut dm: DEVMODEW, primary: bool) -> i32 {
+        let flags = CDS_UPDATEREGISTRY | CDS_NORESET | if primary { CDS_SET_PRIMARY } else { 0 };
+        unsafe {
+            ChangeDisplaySettingsExW(
+                display.name.as_ptr(),
+                &mut dm,
+                std::ptr::null_mut(),
+                flags,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    fn commit(flags: DWORD) -> i32 {
+        unsafe {
+            ChangeDisplaySettingsExW(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                flags,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    fn restore_modes(displays: &[SavedDisplayMode]) -> i32 {
+        for display in displays.iter().filter(|d| !d.virtual_display) {
+            let rc = apply_mode(display, display.dm.clone(), display.primary);
+            if rc != DISP_CHANGE_SUCCESSFUL {
+                log::warn!(
+                    "Failed to restore display {} mode: {}",
+                    display_name(&display.name),
+                    rc
+                );
+            }
+        }
+        for display in displays.iter().filter(|d| d.virtual_display) {
+            let rc = apply_mode(display, display.dm.clone(), display.primary);
+            if rc != DISP_CHANGE_SUCCESSFUL {
+                log::warn!(
+                    "Failed to restore virtual display {} mode: {}",
+                    display_name(&display.name),
+                    rc
+                );
+            }
+        }
+        commit(0)
+    }
+
+    pub fn promote_headless_display() -> ResultType<Option<HeadlessDisplayTopology>> {
+        let displays = active_modes();
+        let Some(virtual_index) = displays.iter().position(|d| d.virtual_display) else {
+            bail!("No active virtual display to promote to primary.");
+        };
+        let position = |dm: &DEVMODEW| unsafe { dm.u1.s2().dmPosition };
+        let current_virtual = &displays[virtual_index];
+        let cur_pos = position(&current_virtual.dm);
+        if current_virtual.primary
+            && cur_pos.x == 0
+            && cur_pos.y == 0
+            && current_virtual.dm.dmPelsWidth == HEADLESS_DISPLAY_WIDTH
+            && current_virtual.dm.dmPelsHeight == HEADLESS_DISPLAY_HEIGHT
+        {
+            return Ok(None);
+        }
+        let mut others = displays
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _)| (index != virtual_index).then_some(index))
+            .collect::<Vec<_>>();
+        let min_x = others
+            .iter()
+            .map(|&index| position(&displays[index].dm).x)
+            .min()
+            .unwrap_or(0);
+        let min_y = others
+            .iter()
+            .map(|&index| position(&displays[index].dm).y)
+            .min()
+            .unwrap_or(0);
+        others.sort_by_key(|&index| {
+            let pos = position(&displays[index].dm);
+            (pos.y, pos.x)
+        });
+
+        let mut target_width = HEADLESS_DISPLAY_WIDTH;
+        let mut virtual_dm = current_virtual.dm.clone();
+        unsafe {
+            virtual_dm.u1.s2_mut().dmPosition.x = 0;
+            virtual_dm.u1.s2_mut().dmPosition.y = 0;
+        }
+        virtual_dm.dmPelsWidth = HEADLESS_DISPLAY_WIDTH;
+        virtual_dm.dmPelsHeight = HEADLESS_DISPLAY_HEIGHT;
+        virtual_dm.dmFields |= DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        let mut rc = apply_mode(&displays[virtual_index], virtual_dm, true);
+        if rc == DISP_CHANGE_BADMODE
+            && current_virtual.dm.dmPelsWidth > 0
+            && current_virtual.dm.dmPelsHeight > 0
+        {
+            let mut fallback_dm = current_virtual.dm.clone();
+            unsafe {
+                fallback_dm.u1.s2_mut().dmPosition.x = 0;
+                fallback_dm.u1.s2_mut().dmPosition.y = 0;
+            }
+            fallback_dm.dmFields |= DM_POSITION;
+            target_width = current_virtual.dm.dmPelsWidth;
+            rc = apply_mode(&displays[virtual_index], fallback_dm, true);
+        }
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            bail!(
+                "Failed to make virtual display {} primary: {}",
+                display_name(&displays[virtual_index].name),
+                rc
+            );
+        }
+        let staged = true;
+
+        for index in others {
+            let mut dm = displays[index].dm.clone();
+            let pos = position(&dm);
+            unsafe {
+                dm.u1.s2_mut().dmPosition.x = target_width as i32 + (pos.x - min_x);
+                dm.u1.s2_mut().dmPosition.y = pos.y - min_y;
+            }
+            dm.dmFields |= DM_POSITION;
+            rc = apply_mode(&displays[index], dm, false);
+            if rc != DISP_CHANGE_SUCCESSFUL {
+                if staged {
+                    restore_modes(&displays);
+                }
+                bail!(
+                    "Failed to move display {} beside headless display: {}",
+                    display_name(&displays[index].name),
+                    rc
+                );
+            }
+        }
+
+        rc = commit(CDS_RESET);
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            if staged {
+                restore_modes(&displays);
+            }
+            bail!("Failed to apply headless display topology: {}", rc);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if active_modes().iter().any(|display| {
+                display.virtual_display
+                    && display.primary
+                    && position(&display.dm).x == 0
+                    && position(&display.dm).y == 0
+            }) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if staged {
+                    restore_modes(&displays);
+                }
+                bail!("Headless virtual display did not become primary in time");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if displays.iter().any(|d| !d.virtual_display) {
+            Ok(Some(HeadlessDisplayTopology { displays }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn restore_headless_display(topology: &HeadlessDisplayTopology) {
+        let active_names: Vec<[u16; 32]> = active_modes().into_iter().map(|d| d.name).collect();
+        let mut physical = Vec::new();
+        let mut virtuals = Vec::new();
+        for display in &topology.displays {
+            if !active_names.iter().any(|name| *name == display.name) {
+                continue;
+            }
+            if display.virtual_display {
+                let mut restored = display.clone();
+                restored.primary = false;
+                virtuals.push(restored);
+            } else {
+                physical.push(display.clone());
+            }
+        }
+        if physical.is_empty() {
+            return;
+        }
+        let mut displays = physical;
+        displays.extend(virtuals);
+        let rc = restore_modes(&displays);
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            log::warn!(
+                "Failed to apply restored physical display topology: {}",
+                rc
+            );
+        }
+    }
+}
+
+pub use headless_topology::{
+    promote_headless_display, restore_headless_display, HeadlessDisplayTopology,
+};

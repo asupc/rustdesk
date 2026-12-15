@@ -31,7 +31,10 @@ use std::{
     },
     path::*,
     ptr::null_mut,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicI8, AtomicU8, Ordering},
+        Arc, Condvar, Mutex, Once,
+    },
     time::{Duration, Instant},
 };
 use wallpaper;
@@ -73,22 +76,27 @@ use winapi::{
         winuser::*,
     },
 };
-use windows::Win32::{
-    Foundation::{
-        CloseHandle as WinCloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE as WinHANDLE,
-    },
-    Security::{
-        GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
-        WinLocalSystemSid, TOKEN_QUERY as WIN_TOKEN_QUERY, TOKEN_USER,
-    },
-    System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    },
-    System::Threading::{
-        OpenProcess as WinOpenProcess, OpenProcessToken as WinOpenProcessToken,
-        QueryFullProcessImageNameW as WinQueryFullProcessImageNameW,
-        PROCESS_QUERY_LIMITED_INFORMATION as WIN_PROCESS_QUERY_LIMITED_INFORMATION,
+use windows::{
+    core::GUID as WinGUID,
+    Win32::{
+        Foundation::{
+            CloseHandle as WinCloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE as WinHANDLE,
+        },
+        Security::{
+            GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
+            WinLocalSystemSid, TOKEN_QUERY as WIN_TOKEN_QUERY, TOKEN_USER,
+        },
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        },
+        System::Power::{PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS},
+        System::Threading::{
+            OpenProcess as WinOpenProcess, OpenProcessToken as WinOpenProcessToken,
+            QueryFullProcessImageNameW as WinQueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION as WIN_PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK,
     },
 };
 use windows_service::{
@@ -1267,6 +1275,151 @@ pub fn is_locked() -> bool {
         return false;
     };
     is_session_locked_flag(session_id) == Some(true)
+}
+
+const PBT_POWERSETTINGCHANGE: u32 = 0x8013;
+const GUID_LIDSWITCH_STATE_CHANGE: WinGUID =
+    WinGUID::from_u128(0xba3e0f4d_b817_4094_a2d1_d56379e6a0f3);
+const GUID_CONSOLE_DISPLAY_STATE: WinGUID =
+    WinGUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+
+#[repr(C)]
+struct PowerSettingChange4 {
+    power_setting: WinGUID,
+    data_length: u32,
+    data: u32,
+}
+
+const POWER_STATE_UNKNOWN: i8 = -1;
+const POWER_STATE_FALSE: i8 = 0;
+const POWER_STATE_TRUE: i8 = 1;
+const POWER_LISTENER_LID: u8 = 1;
+const POWER_LISTENER_DISPLAY: u8 = 2;
+
+static LID_CLOSED_STATE: AtomicI8 = AtomicI8::new(POWER_STATE_UNKNOWN);
+static CONSOLE_DISPLAY_OFF_STATE: AtomicI8 = AtomicI8::new(POWER_STATE_UNKNOWN);
+static POWER_LISTENERS_REGISTERED: AtomicU8 = AtomicU8::new(0);
+static POWER_INITIAL_WAIT_DONE: AtomicU8 = AtomicU8::new(0);
+static POWER_LISTENER_STARTED: Once = Once::new();
+static POWER_LISTENER_WAIT: Mutex<()> = Mutex::new(());
+static POWER_LISTENER_READY: Condvar = Condvar::new();
+
+unsafe extern "system" fn on_power_setting_change(
+    _context: *const core::ffi::c_void,
+    event_type: u32,
+    setting: *const core::ffi::c_void,
+) -> u32 {
+    if event_type == PBT_POWERSETTINGCHANGE && !setting.is_null() {
+        let change = std::ptr::read_unaligned(setting.cast::<PowerSettingChange4>());
+        if change.data_length >= std::mem::size_of::<u32>() as u32 {
+            if change.power_setting == GUID_LIDSWITCH_STATE_CHANGE {
+                LID_CLOSED_STATE.store(
+                    if change.data == 0 {
+                        POWER_STATE_TRUE
+                    } else {
+                        POWER_STATE_FALSE
+                    },
+                    Ordering::Release,
+                );
+            } else if change.power_setting == GUID_CONSOLE_DISPLAY_STATE {
+                CONSOLE_DISPLAY_OFF_STATE.store(
+                    if change.data == 0 {
+                        POWER_STATE_TRUE
+                    } else {
+                        POWER_STATE_FALSE
+                    },
+                    Ordering::Release,
+                );
+            } else {
+                return 0;
+            }
+            if let Ok(_guard) = POWER_LISTENER_WAIT.lock() {
+                POWER_LISTENER_READY.notify_all();
+            }
+        }
+    }
+    0
+}
+
+fn register_power_setting_listener(guid: WinGUID, flag: u8) {
+    // The callback parameters stay allocated for the process lifetime. The registration
+    // handles are intentionally left registered as well: the state applies until exit.
+    let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(on_power_setting_change),
+        Context: null_mut(),
+    }));
+    let mut handle: *mut core::ffi::c_void = null_mut();
+    let error = unsafe {
+        PowerSettingRegisterNotification(
+            &guid,
+            DEVICE_NOTIFY_CALLBACK,
+            WinHANDLE(params as *mut _ as *mut core::ffi::c_void),
+            &mut handle,
+        )
+    };
+    if error.0 == 0 {
+        POWER_LISTENERS_REGISTERED.fetch_or(flag, Ordering::Release);
+    } else {
+        log::debug!(
+            "Power setting notification {:?} is unavailable: {}",
+            guid,
+            error.0
+        );
+    }
+}
+
+fn power_state_known(flag: u8, setting_guid: WinGUID) -> bool {
+    let registered = POWER_LISTENERS_REGISTERED.load(Ordering::Acquire);
+    registered & flag == 0
+        || if setting_guid == GUID_LIDSWITCH_STATE_CHANGE {
+            LID_CLOSED_STATE.load(Ordering::Acquire) != POWER_STATE_UNKNOWN
+        } else {
+            CONSOLE_DISPLAY_OFF_STATE.load(Ordering::Acquire) != POWER_STATE_UNKNOWN
+        }
+}
+
+fn ensure_power_listeners() {
+    POWER_LISTENER_STARTED.call_once(|| {
+        register_power_setting_listener(GUID_LIDSWITCH_STATE_CHANGE, POWER_LISTENER_LID);
+        register_power_setting_listener(GUID_CONSOLE_DISPLAY_STATE, POWER_LISTENER_DISPLAY);
+    });
+    if POWER_INITIAL_WAIT_DONE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut guard = POWER_LISTENER_WAIT.lock().unwrap();
+    while !(power_state_known(POWER_LISTENER_LID, GUID_LIDSWITCH_STATE_CHANGE)
+        && power_state_known(POWER_LISTENER_DISPLAY, GUID_CONSOLE_DISPLAY_STATE))
+    {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next_guard, _) = match POWER_LISTENER_READY.wait_timeout(guard, deadline - now) {
+            Ok(wait_result) => wait_result,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard = next_guard;
+    }
+    drop(guard);
+    POWER_INITIAL_WAIT_DONE.store(1, Ordering::Release);
+}
+
+fn read_power_state(state: &AtomicI8) -> Option<bool> {
+    ensure_power_listeners();
+    match state.load(Ordering::Acquire) {
+        POWER_STATE_TRUE => Some(true),
+        POWER_STATE_FALSE => Some(false),
+        _ => None,
+    }
+}
+
+pub fn is_lid_closed() -> Option<bool> {
+    read_power_state(&LID_CLOSED_STATE)
+}
+
+pub fn is_console_display_off() -> Option<bool> {
+    read_power_state(&CONSOLE_DISPLAY_OFF_STATE)
 }
 
 #[inline]

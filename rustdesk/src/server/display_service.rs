@@ -28,6 +28,20 @@ lazy_static::lazy_static! {
     static ref SYNC_DISPLAYS: Arc<Mutex<SyncDisplaysInfo>> = Default::default();
 }
 
+#[cfg(windows)]
+static HEADLESS_DISPLAY_ADDED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static HEADLESS_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static HEADLESS_DISPLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static HEADLESS_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static HEADLESS_TOPOLOGY: Mutex<Option<virtual_display_manager::HeadlessDisplayTopology>> =
+    Mutex::new(None);
+#[cfg(windows)]
+static HEADLESS_SHUTDOWN_HOOK: std::sync::Once = std::sync::Once::new();
+
 #[cfg(target_os = "linux")]
 lazy_static::lazy_static! {
     static ref WAYLAND_UINPUT_RECT: Mutex<WaylandUinputRect> = Default::default();
@@ -939,16 +953,28 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<(Vec<DisplayInfo>
             return Ok((displays, primary_display_idx));
         }
     }
-    #[cfg(not(windows))]
-    let displays = display_service::try_get_displays();
     #[cfg(windows)]
-    let displays = display_service::try_get_displays_add_amyuni_headless();
-    let displays = displays?;
-    let primary_display_idx = get_primary_2(&displays);
-    let sync_displays = update_sync_displays(&displays);
-    let primary_display_idx =
-        normalize_primary_display_idx(primary_display_idx, sync_displays.len());
-    Ok((sync_displays, primary_display_idx))
+    {
+        let (sync_displays, primary_display_idx) = hbb_common::tokio::task::spawn_blocking(|| {
+            let (displays, primary_display_idx) =
+                display_service::try_get_displays_for_remote_login()?;
+            let sync_displays = update_sync_displays(&displays);
+            Ok::<_, hbb_common::anyhow::Error>((sync_displays, primary_display_idx))
+        })
+        .await??;
+        let primary_display_idx =
+            normalize_primary_display_idx(primary_display_idx, sync_displays.len());
+        return Ok((sync_displays, primary_display_idx));
+    }
+    #[cfg(not(windows))]
+    {
+        let displays = display_service::try_get_displays()?;
+        let primary_display_idx = get_primary_2(&displays);
+        let sync_displays = update_sync_displays(&displays);
+        let primary_display_idx =
+            normalize_primary_display_idx(primary_display_idx, sync_displays.len());
+        Ok((sync_displays, primary_display_idx))
+    }
 }
 
 #[inline]
@@ -997,10 +1023,393 @@ pub fn try_get_displays() -> ResultType<Vec<Display>> {
     Ok(Display::all()?)
 }
 
+#[cfg(windows)]
+pub(super) fn is_headless_virtual_display(display: &Display) -> bool {
+    virtual_display_manager::is_headless_virtual_display(&display.name())
+}
+
+#[cfg(windows)]
+fn headless_display_is_primary(displays: &[Display]) -> bool {
+    displays
+        .iter()
+        .any(|display| is_headless_virtual_display(display) && display.is_primary())
+}
+
+#[cfg(windows)]
+fn prioritize_headless_display(mut displays: Vec<Display>) -> Vec<Display> {
+    if let Some(pos) = displays.iter().position(is_headless_virtual_display) {
+        if pos != 0 {
+            displays.swap(0, pos);
+        }
+    }
+    displays
+}
+
+#[cfg(windows)]
+fn should_use_headless_display(
+    physical_console: Option<bool>,
+    lid_closed: Option<bool>,
+    display_off: Option<bool>,
+) -> bool {
+    physical_console == Some(true) && (lid_closed == Some(true) || display_off == Some(true))
+}
+
+#[cfg(windows)]
+pub(super) fn headless_display_needed() -> bool {
+    let physical_console = crate::platform::is_physical_console_session();
+    if physical_console != Some(true) {
+        return false;
+    }
+    let lid_closed = crate::platform::is_lid_closed();
+    if lid_closed == Some(true) {
+        return true;
+    }
+    should_use_headless_display(
+        physical_console,
+        lid_closed,
+        crate::platform::is_console_display_off(),
+    )
+}
+
+#[cfg(windows)]
+fn register_headless_shutdown_hook() {
+    HEADLESS_SHUTDOWN_HOOK.call_once(|| {
+        shutdown_hooks::add_shutdown_hook(headless_shutdown_hook);
+    });
+}
+
+#[cfg(windows)]
+fn mark_headless_owned() {
+    HEADLESS_DISPLAY_ADDED.store(true, Ordering::SeqCst);
+    register_headless_shutdown_hook();
+    start_headless_cleanup_watcher();
+}
+
+#[cfg(windows)]
+fn needs_headless_promotion(
+    has_saved_topology: bool,
+    virtual_is_primary: bool,
+    has_physical: bool,
+) -> bool {
+    !virtual_is_primary || (!has_saved_topology && has_physical)
+}
+
+#[cfg(windows)]
+fn can_recreate_unusable_headless_display(
+    force_headless: bool,
+    virtual_is_primary: bool,
+    active_remote_conns: usize,
+) -> bool {
+    force_headless && !virtual_is_primary && active_remote_conns <= 1
+}
+
+#[cfg(windows)]
+fn plug_in_headless_owned_locked() -> ResultType<()> {
+    virtual_display_manager::plug_in_headless()?;
+    mark_headless_owned();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn plug_in_headless_owned() -> ResultType<()> {
+    let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+    plug_in_headless_owned_locked()
+}
+
+#[cfg(windows)]
+fn plug_in_headless_owned_with_retry() -> ResultType<()> {
+    let mut last_err = None;
+    for attempt in 0..20 {
+        if Display::all()
+            .map(|displays| displays.iter().any(is_headless_virtual_display))
+            .unwrap_or(false)
+        {
+            let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+            mark_headless_owned();
+            return Ok(());
+        }
+        match plug_in_headless_owned() {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+        if attempt < 19 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| hbb_common::anyhow::anyhow!("plug in headless failed")))
+}
+
+#[cfg(windows)]
+fn promote_headless_display_locked() -> bool {
+    // ChangeDisplaySettingsExW fails with DISP_CHANGE_FAILED when the console session is
+    // locked and the calling thread is still attached to the default desktop. Use a fresh
+    // thread bound to the active input desktop (usually Winlogon), and keep shared async
+    // worker threads on their original desktop.
+    let result = std::thread::spawn(|| {
+        crate::platform::try_change_desktop();
+        virtual_display_manager::promote_headless_display()
+    })
+    .join();
+    match result {
+        Ok(Ok(maybe_topology)) => {
+            if let Some(topology) = maybe_topology {
+                HEADLESS_TOPOLOGY.lock().unwrap().get_or_insert(topology);
+            }
+            register_headless_shutdown_hook();
+            log::info!("Headless virtual display promoted to primary");
+            true
+        }
+        Ok(Err(e)) => {
+            log::warn!("Failed to promote headless virtual display: {e}");
+            false
+        }
+        Err(_) => {
+            log::warn!("Headless display promotion thread panicked");
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+extern "C" fn headless_shutdown_hook() {
+    if let Ok(_guard) = HEADLESS_LIFECYCLE_LOCK.try_lock() {
+        if let Ok(mut topology) = HEADLESS_TOPOLOGY.try_lock() {
+            if let Some(topology) = topology.take() {
+                virtual_display_manager::restore_headless_display(&topology);
+            }
+        }
+        if HEADLESS_DISPLAY_ADDED.swap(false, Ordering::SeqCst) {
+            let _ = virtual_display_manager::plug_out_headless();
+        }
+        HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn restore_headless_topology_locked() {
+    let topology = HEADLESS_TOPOLOGY.lock().unwrap().take();
+    if let Some(topology) = topology {
+        let result = std::thread::spawn(move || {
+            crate::platform::try_change_desktop();
+            virtual_display_manager::restore_headless_display(&topology);
+        })
+        .join();
+        match result {
+            Ok(()) => log::info!("Restored physical display topology after headless session"),
+            Err(_) => log::warn!("Headless display restore thread panicked"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn start_headless_cleanup_watcher() {
+    if HEADLESS_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut failures = 0u32;
+        while HEADLESS_DISPLAY_ADDED.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if headless_display_needed()
+                || crate::server::connection::active_remote_connection_count() > 0
+            {
+                failures = 0;
+                continue;
+            }
+            let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+            if !HEADLESS_DISPLAY_ADDED.load(Ordering::SeqCst) {
+                break;
+            }
+            if headless_display_needed()
+                || crate::server::connection::active_remote_connection_count() > 0
+            {
+                failures = 0;
+                continue;
+            }
+            restore_headless_topology_locked();
+            let result = virtual_display_manager::plug_out_headless().and_then(|_| {
+                virtual_display_manager::reset_all()
+            });
+            let still_attached = Display::all()
+                .map(|displays| displays.iter().any(is_headless_virtual_display))
+                .unwrap_or(false);
+            if result.is_ok() && !still_attached {
+                HEADLESS_DISPLAY_ADDED.store(false, Ordering::SeqCst);
+                HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
+                log::info!("Removed headless virtual display; physical display restored");
+                break;
+            }
+            failures = failures.saturating_add(1);
+            if failures == 1 || failures % 10 == 0 {
+                if let Err(e) = result {
+                    log::warn!("Failed to remove headless virtual display: {e}");
+                } else {
+                    log::warn!("Headless virtual display is still active after removal request");
+                }
+            }
+        }
+        HEADLESS_CLEANUP_STARTED.store(false, Ordering::SeqCst);
+        if HEADLESS_DISPLAY_ADDED.load(Ordering::SeqCst) {
+            start_headless_cleanup_watcher();
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(super) fn reset_virtual_displays_for_disconnect() {
+    let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+    if headless_display_needed() {
+        let has_virtual = Display::all()
+            .map(|displays| displays.iter().any(is_headless_virtual_display))
+            .unwrap_or(false);
+        if has_virtual {
+            // Keep the headless desktop alive between reconnects while the console display
+            // is still unavailable. The watcher restores and removes it once the lid opens
+            // or the console display returns with no active session.
+            HEADLESS_DISPLAY_ADDED.store(true, Ordering::SeqCst);
+            start_headless_cleanup_watcher();
+            log::debug!("Keeping headless virtual display after disconnect");
+            return;
+        }
+    }
+    restore_headless_topology_locked();
+    let owned = HEADLESS_DISPLAY_ADDED.load(Ordering::SeqCst);
+    HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
+    if let Err(e) = virtual_display_manager::reset_all() {
+        log::warn!("Failed to reset virtual displays after disconnect: {e}");
+    }
+    let still_attached = Display::all()
+        .map(|displays| displays.iter().any(is_headless_virtual_display))
+        .unwrap_or(false);
+    if owned && still_attached {
+        // Windows can refuse to remove the last remaining active display while the lid is
+        // closed. Keep the watcher alive so the virtual display is removed once a physical
+        // display returns.
+        HEADLESS_DISPLAY_ADDED.store(true, Ordering::SeqCst);
+        start_headless_cleanup_watcher();
+        hbb_common::throttled_log!(
+            Duration::from_secs(10), warn,
+            "Headless virtual display is still attached after disconnect; cleanup deferred"
+        );
+    } else {
+        HEADLESS_DISPLAY_ADDED.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn can_create_headless_display() -> bool {
+    let is_installed = crate::platform::is_installed();
+    let is_elevated = crate::platform::is_elevated(None).unwrap_or(false);
+    let is_root = crate::platform::is_root();
+    let driver_already_installed = if is_installed || is_elevated || is_root {
+        false
+    } else {
+        virtual_display_manager::is_amyuni_driver_installed()
+    };
+    can_manage_headless_virtual_display(
+        is_installed,
+        is_elevated,
+        is_root,
+        driver_already_installed,
+        true,
+    )
+}
+
+#[cfg(windows)]
+pub fn cleanup_stale_headless_display_on_startup() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("headless-startup-check".into())
+        .spawn(|| {
+            if !virtual_display_manager::is_virtual_display_supported() {
+                return;
+            }
+            let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+            let displays = Display::all().unwrap_or_default();
+            if !displays.iter().any(is_headless_virtual_display) {
+                return;
+            }
+            let has_physical = displays.iter().any(|d| !is_headless_virtual_display(d));
+            if headless_display_needed()
+                || crate::server::connection::active_remote_connection_count() > 0
+                || !has_physical
+            {
+                mark_headless_owned();
+                return;
+            }
+            log::info!("Removing stale headless virtual display on startup");
+            if let Err(e) = virtual_display_manager::reset_all() {
+                log::warn!("Failed to remove stale headless virtual display on startup: {e}");
+                mark_headless_owned();
+                return;
+            }
+            let still_attached = Display::all()
+                .map(|displays| displays.iter().any(is_headless_virtual_display))
+                .unwrap_or(false);
+            if still_attached {
+                mark_headless_owned();
+            }
+        })
+    {
+        log::warn!("Failed to spawn headless startup check thread: {err}");
+    }
+}
+
+#[cfg(windows)]
+pub fn try_ensure_headless_display() -> bool {
+    if !headless_display_needed() {
+        return false;
+    }
+    let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+    let mut displays = Display::all().unwrap_or_default();
+    if !displays.iter().any(is_headless_virtual_display) {
+        if !can_create_headless_display() {
+            return false;
+        }
+        if let Err(e) = plug_in_headless_owned_locked() {
+            log::warn!("Failed to create headless virtual display: {e}");
+            return false;
+        }
+        let mut attached = false;
+        for _ in 0..15 {
+            displays = Display::all().unwrap_or_default();
+            if displays.iter().any(is_headless_virtual_display) {
+                attached = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if !attached {
+            log::warn!("Headless virtual display was not attached in time");
+            return false;
+        }
+    }
+    let has_saved_topology = HEADLESS_TOPOLOGY.lock().unwrap().is_some();
+    let virtual_is_primary = headless_display_is_primary(&displays);
+    let has_physical = displays.iter().any(|d| !is_headless_virtual_display(d));
+    if needs_headless_promotion(has_saved_topology, virtual_is_primary, has_physical) {
+        promote_headless_display_locked();
+        displays = Display::all().unwrap_or_default();
+    }
+    if !headless_display_is_primary(&displays) {
+        log::warn!("Headless virtual display is attached but could not be made primary");
+        return false;
+    }
+    mark_headless_owned();
+    HEADLESS_DISPLAY_ACTIVE.store(true, Ordering::SeqCst);
+    true
+}
+
 #[inline]
 #[cfg(windows)]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
-    try_get_displays_(false)
+    let displays = try_get_displays_(false, false)?;
+    if headless_display_is_primary(&displays) {
+        if headless_display_needed() {
+            HEADLESS_DISPLAY_ACTIVE.store(true, Ordering::SeqCst);
+        }
+        return Ok(prioritize_headless_display(displays));
+    }
+    Ok(displays)
 }
 
 // We can't get full control of the virtual display if we use amyuni idd.
@@ -1010,11 +1419,83 @@ pub fn try_get_displays() -> ResultType<Vec<Display>> {
 #[inline]
 #[cfg(windows)]
 pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
-    try_get_displays_(true)
+    try_get_displays_(true, false)
 }
 
 #[cfg(windows)]
+pub fn try_get_displays_for_remote_login() -> ResultType<(Vec<Display>, usize)> {
+    let force_headless = headless_display_needed();
+    let mut displays = try_get_displays_(true, force_headless)?;
+    let should_use_virtual = force_headless || HEADLESS_DISPLAY_ACTIVE.load(Ordering::SeqCst);
+    if should_use_virtual && displays.iter().any(is_headless_virtual_display) {
+        let has_saved_topology = HEADLESS_TOPOLOGY.lock().unwrap().is_some();
+        let virtual_is_primary = headless_display_is_primary(&displays);
+        let has_physical = displays.iter().any(|d| !is_headless_virtual_display(d));
+        if needs_headless_promotion(has_saved_topology, virtual_is_primary, has_physical) {
+            let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+            let has_saved_topology = HEADLESS_TOPOLOGY.lock().unwrap().is_some();
+            let virtual_is_primary = headless_display_is_primary(&displays);
+            let has_physical = displays.iter().any(|d| !is_headless_virtual_display(d));
+            if needs_headless_promotion(has_saved_topology, virtual_is_primary, has_physical) {
+                promote_headless_display_locked();
+                if let Ok(updated) = Display::all() {
+                    displays = updated;
+                }
+            }
+        }
+        if can_recreate_unusable_headless_display(
+            force_headless,
+            headless_display_is_primary(&displays),
+            crate::server::connection::active_remote_connection_count(),
+        ) {
+            // A virtual output left detached by an earlier service process can still be
+            // enumerated but reject mode changes. Recreate it once for this login.
+            log::warn!("Existing headless virtual display is unusable; recreating it");
+            {
+                let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+                if let Err(e) = virtual_display_manager::reset_all() {
+                    log::warn!("Failed to remove unusable headless virtual display: {e}");
+                }
+                *HEADLESS_TOPOLOGY.lock().unwrap() = None;
+                HEADLESS_DISPLAY_ADDED.store(false, Ordering::SeqCst);
+                HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            displays = try_get_displays_(true, true)?;
+            if displays.iter().any(is_headless_virtual_display) {
+                let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+                promote_headless_display_locked();
+                if let Ok(updated) = Display::all() {
+                    displays = updated;
+                }
+            }
+        }
+    }
+    if should_use_virtual && headless_display_is_primary(&displays) {
+        if force_headless {
+            let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+            mark_headless_owned();
+        }
+        HEADLESS_DISPLAY_ACTIVE.store(true, Ordering::SeqCst);
+        return Ok((prioritize_headless_display(displays), 0));
+    }
+    if force_headless {
+        if displays.iter().any(is_headless_virtual_display) {
+            log::warn!(
+                "Headless virtual display is attached but is not the primary display; using physical display"
+            );
+        } else {
+            log::warn!(
+                "Headless mode detected, but no RustDesk virtual display is available; using physical display"
+            );
+        }
+    }
+    let primary_display_idx = get_primary_2(&displays);
+    Ok((displays, primary_display_idx))
+}
+
 #[inline]
+#[cfg(windows)]
 fn can_manage_headless_virtual_display(
     is_installed: bool,
     is_elevated: bool,
@@ -1027,7 +1508,10 @@ fn can_manage_headless_virtual_display(
 
 #[inline]
 #[cfg(windows)]
-pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
+pub fn try_get_displays_(
+    add_amyuni_headless: bool,
+    force_headless: bool,
+) -> ResultType<Vec<Display>> {
     let mut displays = Display::all()?;
 
     if !virtual_display_manager::is_virtual_display_supported() {
@@ -1059,7 +1543,12 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
     //     return Ok(displays);
     // }
 
-    if !no_displays(&displays) {
+    let has_headless = displays.iter().any(is_headless_virtual_display);
+    let no_display = no_displays(&displays);
+    if !no_display && !force_headless {
+        return Ok(displays);
+    }
+    if has_headless {
         return Ok(displays);
     }
 
@@ -1084,13 +1573,28 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
         return Ok(displays);
     }
 
-    log::debug!("no displays, create virtual display");
-    if let Err(e) = virtual_display_manager::plug_in_headless() {
+    log::debug!(
+        "{}",
+        if force_headless {
+            "headless mode, create virtual display"
+        } else {
+            "no displays, create virtual display"
+        }
+    );
+    let plugged_in = if force_headless {
+        plug_in_headless_owned_with_retry()
+    } else {
+        virtual_display_manager::plug_in_headless()
+    };
+    if let Err(e) = plugged_in {
         log::error!("plug in headless failed {}", e);
     } else {
         displays = Display::all()?;
-        for _ in 0..10 {
-            if !no_displays(&displays) {
+        for _ in 0..15 {
+            if displays.iter().any(is_headless_virtual_display) {
+                break;
+            }
+            if !force_headless && !no_displays(&displays) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1264,7 +1768,10 @@ mod wayland_layout_tests {
 
 #[cfg(all(test, windows))]
 mod uu_headless_display_tests {
-    use super::can_manage_headless_virtual_display;
+    use super::{
+        can_manage_headless_virtual_display, can_recreate_unusable_headless_display,
+        needs_headless_promotion, should_use_headless_display,
+    };
 
     #[test]
     fn headless_virtual_display_allowed_when_installed_or_elevated() {
@@ -1286,5 +1793,50 @@ mod uu_headless_display_tests {
         assert!(can_manage_headless_virtual_display(
             false, false, false, true, true
         ));
+    }
+
+    #[test]
+    fn headless_display_requires_console_and_lid_or_screen_off() {
+        assert!(should_use_headless_display(
+            Some(true),
+            Some(true),
+            None
+        ));
+        assert!(should_use_headless_display(
+            Some(true),
+            None,
+            Some(true)
+        ));
+        assert!(!should_use_headless_display(
+            Some(false),
+            Some(true),
+            Some(true)
+        ));
+        assert!(!should_use_headless_display(None, Some(true), Some(true)));
+        assert!(!should_use_headless_display(
+            Some(true),
+            Some(false),
+            Some(false)
+        ));
+    }
+
+    #[test]
+    fn headless_promotion_skips_sole_virtual_primary_without_physical_displays() {
+        assert!(!needs_headless_promotion(false, true, false));
+        assert!(!needs_headless_promotion(true, true, false));
+        assert!(needs_headless_promotion(false, false, false));
+        assert!(needs_headless_promotion(false, false, true));
+        assert!(needs_headless_promotion(false, true, true));
+        assert!(!needs_headless_promotion(true, true, true));
+        assert!(needs_headless_promotion(true, false, true));
+    }
+
+    #[test]
+    fn headless_recreate_allows_current_login_connection_but_not_additional_peers() {
+        assert!(can_recreate_unusable_headless_display(true, false, 0));
+        assert!(can_recreate_unusable_headless_display(true, false, 1));
+        assert!(!can_recreate_unusable_headless_display(true, false, 2));
+        assert!(!can_recreate_unusable_headless_display(true, true, 1));
+        assert!(!can_recreate_unusable_headless_display(false, false, 1));
     }
 }
