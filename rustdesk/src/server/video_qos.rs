@@ -420,6 +420,7 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -429,6 +430,7 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.auto_adjust_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -895,6 +897,19 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    #[test]
+    fn fps_limits_apply_before_the_next_network_sample() {
+        let mut qos = stable_qos();
+        qos.user_custom_fps(1, 12);
+        assert_eq!(qos.fps(), 12);
+        qos.user_auto_adjust_fps(1, 8);
+        assert_eq!(qos.fps(), 8);
+        qos.user_custom_fps(1, 60);
+        assert_eq!(qos.fps(), 8);
+        qos.user_auto_adjust_fps(1, 60);
+        assert_eq!(qos.fps(), FPS);
     }
 
     #[test]
