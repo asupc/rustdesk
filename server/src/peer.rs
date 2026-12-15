@@ -188,7 +188,7 @@ impl PeerMap {
 
     #[inline]
     pub(crate) async fn is_peer_online(&self, id: &str, reg_timeout_ms: i64) -> bool {
-        if let Some(peer) = self.map.read().await.get(id).cloned() {
+        if let Some(peer) = self.get_in_memory(id).await {
             let guard = peer.read().await;
             return (guard.last_reg_time.elapsed().as_millis() as i64) < reg_timeout_ms;
         }
