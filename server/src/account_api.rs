@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use tower_http::cors::CorsLayer;
 
 const DEFAULT_REG_TIMEOUT_MS: i64 = 30_000;
-const JWT_EXPIRATION_DAYS: i64 = 30;
+const API_JWT_SECRET_CONFIG_KEY: &str = "api_jwt_secret";
+const API_JWT_SECRET_FILE: &str = "./api_jwt_secret";
 const SAME_ACCOUNT_TICKET_TTL_SECS: i64 = 60;
 const SAME_ACCOUNT_TICKET_PURPOSE: &str = "same_account_login";
 const MAX_KEYMAP_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -31,7 +32,6 @@ struct ApiState {
     pm: PeerMap,
     jwt_secret: Arc<String>,
     consumed_tickets: Arc<Mutex<HashMap<String, i64>>>,
-    revoked_tokens: Arc<Mutex<HashMap<String, i64>>>,
     login_failures: Arc<Mutex<HashMap<String, Vec<i64>>>>,
 }
 
@@ -43,7 +43,9 @@ struct Claims {
     jti: String,
     #[serde(default = "default_token_version")]
     ver: i64,
-    exp: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exp: Option<usize>,
+    #[serde(default)]
     iat: usize,
 }
 
@@ -238,25 +240,95 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn load_or_create_jwt_secret() -> String {
-    if let Some(env_secret) = get_arg_opt("API_JWT_SECRET") {
+fn write_jwt_secret_file_if_missing(path: &std::path::Path, secret: &str) {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(secret.as_bytes()) {
+                log::warn!("Failed to write {}: {}", path.display(), err);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            log::warn!("Failed to persist {}: {}", path.display(), err);
+        }
+    }
+}
+
+async fn resolve_jwt_secret(
+    db: &crate::database::Database,
+    env_secret: Option<String>,
+    secret_path: &std::path::Path,
+) -> String {
+    if let Some(env_secret) = env_secret {
         let trimmed = env_secret.trim().to_owned();
         if !trimmed.is_empty() {
             return trimmed;
         }
     }
-    let path = "./api_jwt_secret";
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let trimmed = existing.trim().to_owned();
-        if !trimmed.is_empty() {
-            return trimmed;
+    match db.get_server_config(API_JWT_SECRET_CONFIG_KEY).await {
+        Ok(Some(existing)) => {
+            let trimmed = existing.trim().to_owned();
+            if !trimmed.is_empty() {
+                write_jwt_secret_file_if_missing(secret_path, &trimmed);
+                return trimmed;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            log::warn!("Failed to read JWT secret from database: {}", err);
         }
     }
-    let generated = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    if let Err(err) = std::fs::write(path, &generated) {
-        log::warn!("Failed to persist {}: {}", path, err);
+    if let Ok(existing) = std::fs::read_to_string(secret_path) {
+        let trimmed = existing.trim().to_owned();
+        if !trimmed.is_empty() {
+            match db
+                .set_server_config_if_absent(API_JWT_SECRET_CONFIG_KEY, &trimmed)
+                .await
+            {
+                Ok(stored) if !stored.is_empty() => return stored,
+                Ok(_) => return trimmed,
+                Err(err) => {
+                    log::warn!("Failed to migrate JWT secret into database: {}", err);
+                    return trimmed;
+                }
+            }
+        }
     }
-    generated
+    let generated = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let resolved = match db
+        .set_server_config_if_absent(API_JWT_SECRET_CONFIG_KEY, &generated)
+        .await
+    {
+        Ok(stored) if !stored.is_empty() => stored,
+        Ok(_) => generated,
+        Err(err) => {
+            log::warn!("Failed to persist JWT secret to database: {}", err);
+            generated
+        }
+    };
+    write_jwt_secret_file_if_missing(secret_path, &resolved);
+    resolved
+}
+
+async fn load_or_create_jwt_secret(db: &crate::database::Database) -> String {
+    resolve_jwt_secret(
+        db,
+        get_arg_opt("API_JWT_SECRET"),
+        std::path::Path::new(API_JWT_SECRET_FILE),
+    )
+    .await
 }
 
 fn normalize_peer_id(raw: &str) -> String {
@@ -296,15 +368,30 @@ fn issue_same_account_ticket(
     .map_err(|err| format!("Failed to sign same-account ticket: {err}"))
 }
 
+fn access_token_validation() -> Validation {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = false;
+    validation.required_spec_claims.clear();
+    validation
+}
+
+fn token_revocation_key(token: &str, claims: &Claims) -> String {
+    if !claims.jti.trim().is_empty() {
+        claims.jti.trim().to_owned()
+    } else {
+        let digest = sodiumoxide::crypto::hash::sha256::hash(token.as_bytes());
+        format!("legacy:{}", base64::encode(digest.as_ref()))
+    }
+}
+
 fn issue_token(account: &AccountRecord, secret: &str) -> Result<String, String> {
     let now = Utc::now();
-    let exp = (now + Duration::days(JWT_EXPIRATION_DAYS)).timestamp();
     let claims = Claims {
         sub: account.id.clone(),
         username: account.username.clone(),
         jti: uuid::Uuid::new_v4().to_string(),
         ver: account.token_version,
-        exp: usize::try_from(exp).unwrap_or(usize::MAX),
+        exp: None,
         iat: usize::try_from(now.timestamp()).unwrap_or(0),
     };
     encode(
@@ -332,21 +419,23 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
 async fn authenticate(headers: &HeaderMap, state: &ApiState) -> Result<AccountRecord, Response> {
     let token = extract_bearer_token(headers)
         .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "未登录或登录凭证缺失"))?;
-    let validation = Validation::new(Algorithm::HS256);
+    let validation = access_token_validation();
     let data = decode::<Claims>(
         &token,
         &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
         &validation,
     )
-    .map_err(|_| json_error(StatusCode::UNAUTHORIZED, "登录凭证无效或已过期"))?;
+    .map_err(|_| json_error(StatusCode::UNAUTHORIZED, "登录凭证无效，请重新登录"))?;
 
-    if !data.claims.jti.is_empty() {
-        if let Ok(mut revoked) = state.revoked_tokens.lock() {
-            let now_ts = Utc::now().timestamp();
-            revoked.retain(|_, exp_ts| *exp_ts > now_ts);
-            if revoked.contains_key(&data.claims.jti) {
-                return Err(json_error(StatusCode::UNAUTHORIZED, "登录凭证已注销，请重新登录"));
-            }
+    let revocation_key = token_revocation_key(&token, &data.claims);
+    match state.pm.db.is_token_revoked(&revocation_key).await {
+        Ok(true) => {
+            return Err(json_error(StatusCode::UNAUTHORIZED, "登录凭证已注销，请重新登录"));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            log::error!("Database error checking revoked token: {}", err);
+            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误"));
         }
     }
     match state.pm.db.get_account_by_id(&data.claims.sub).await {
@@ -597,17 +686,21 @@ async fn handle_logout(
     headers: HeaderMap,
 ) -> Response {
     if let Some(token) = extract_bearer_token(&headers) {
-        let validation = Validation::new(Algorithm::HS256);
+        let validation = access_token_validation();
         if let Ok(data) = decode::<Claims>(
             &token,
             &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
             &validation,
         ) {
-            if !data.claims.jti.is_empty() {
-                if let Ok(mut revoked) = state.revoked_tokens.lock() {
-                    let exp_ts = i64::try_from(data.claims.exp).unwrap_or(i64::MAX);
-                    revoked.insert(data.claims.jti, exp_ts);
-                }
+            let revocation_key = token_revocation_key(&token, &data.claims);
+            if let Err(err) = state
+                .pm
+                .db
+                .revoke_token(&revocation_key, &data.claims.sub, data.claims.ver)
+                .await
+            {
+                log::error!("Failed to persist revoked token: {}", err);
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务端数据库错误");
             }
         }
     }
@@ -1161,11 +1254,11 @@ fn build_router(state: ApiState) -> Router {
 pub(crate) async fn start_api_server(bind_addr: Option<IpAddr>, api_port: u16, pm: PeerMap) {
     let ip = bind_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let addr = SocketAddr::new(ip, api_port);
+    let jwt_secret = Arc::new(load_or_create_jwt_secret(&pm.db).await);
     let state = ApiState {
         pm,
-        jwt_secret: Arc::new(load_or_create_jwt_secret()),
+        jwt_secret,
         consumed_tickets: Arc::new(Mutex::new(HashMap::new())),
-        revoked_tokens: Arc::new(Mutex::new(HashMap::new())),
         login_failures: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = build_router(state);
@@ -1187,6 +1280,21 @@ mod password_tests {
     use super::*;
     use hbb_common::tokio;
 
+    fn make_state(db: crate::database::Database, jwt_secret: String) -> ApiState {
+        ApiState {
+            pm: PeerMap::with_database(db),
+            jwt_secret: Arc::new(jwt_secret),
+            consumed_tickets: Default::default(),
+            login_failures: Default::default(),
+        }
+    }
+
+    fn headers_for(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    }
+
     #[tokio::test]
     async fn password_change_requires_old_password_and_invalidates_all_tokens() {
         let dir = tempfile::tempdir().unwrap();
@@ -1194,20 +1302,9 @@ mod password_tests {
         let db = crate::database::Database::new(path.to_str().unwrap()).await.unwrap();
         let hash = bcrypt::hash("old password", 4).unwrap();
         let account = db.create_account("alice", &hash, "Alice").await.unwrap();
-        let state = ApiState {
-            pm: PeerMap::with_database(db),
-            jwt_secret: Arc::new("test-secret".to_owned()),
-            consumed_tickets: Default::default(),
-            revoked_tokens: Default::default(),
-            login_failures: Default::default(),
-        };
-        let headers_for = |token: String| {
-            let mut headers = HeaderMap::new();
-            headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-            headers
-        };
-        let first = headers_for(issue_token(&account, &state.jwt_secret).unwrap());
-        let second = headers_for(issue_token(&account, &state.jwt_secret).unwrap());
+        let state = make_state(db, "test-secret".to_owned());
+        let first = headers_for(&issue_token(&account, &state.jwt_secret).unwrap());
+        let second = headers_for(&issue_token(&account, &state.jwt_secret).unwrap());
         let change = |headers, old: &str, new: &str| handle_change_password(
             Extension(state.clone()), headers,
             Json(ChangePasswordPayload { old_password: old.into(), new_password: new.into() }),
@@ -1225,9 +1322,178 @@ mod password_tests {
         let updated = state.pm.db.get_account_by_id(&account.id).await.unwrap().unwrap();
         assert!(!bcrypt::verify("old password", &updated.password_hash).unwrap());
         assert!(bcrypt::verify(" new password ", &updated.password_hash).unwrap());
-        let fresh = headers_for(issue_token(&updated, &state.jwt_secret).unwrap());
+        let fresh = headers_for(&issue_token(&updated, &state.jwt_secret).unwrap());
         assert!(authenticate(&fresh, &state).await.is_ok());
         state.login_failures.lock().unwrap().insert("alice".into(), vec![Utc::now().timestamp(); LOGIN_RATE_LIMIT_MAX_FAILURES]);
         assert_eq!(change(fresh, " new password ", "another password").await.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn access_tokens_never_expire_and_survive_server_restart_or_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("persistent-auth.sqlite3");
+        let secret_path = dir.path().join("api_jwt_secret");
+
+        // Fresh server creates secret in DB (and fallback file), issues token without exp.
+        let db = crate::database::Database::new(db_path.to_str().unwrap()).await.unwrap();
+        let account = db.create_account("alice", "hash", "Alice").await.unwrap();
+        let secret = resolve_jwt_secret(&db, None, &secret_path).await;
+        let state = make_state(db, secret.clone());
+
+        let token = issue_token(&account, &state.jwt_secret).unwrap();
+        let decoded = decode::<Claims>(
+            &token,
+            &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
+            &access_token_validation(),
+        )
+        .unwrap();
+        assert_eq!(decoded.claims.exp, None);
+        assert!(authenticate(&headers_for(&token), &state).await.is_ok());
+
+        // Pre-upgrade token with past exp and legacy token without jti/ver also authenticate.
+        let past_exp_token = encode(
+            &Header::new(Algorithm::HS256),
+            &json!({
+                "sub": account.id,
+                "username": account.username,
+                "jti": "pre-upgrade-jti",
+                "ver": account.token_version,
+                "exp": 1,
+                "iat": 1,
+            }),
+            &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
+        )
+        .unwrap();
+        let legacy_no_jti_token = encode(
+            &Header::new(Algorithm::HS256),
+            &json!({
+                "sub": account.id,
+                "username": account.username,
+                "exp": 1,
+                "iat": 1,
+            }),
+            &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
+        )
+        .unwrap();
+        assert!(authenticate(&headers_for(&past_exp_token), &state).await.is_ok());
+        assert!(authenticate(&headers_for(&legacy_no_jti_token), &state).await.is_ok());
+
+        // Simulate server upgrade / restart even if ./api_jwt_secret file is missing.
+        drop(state);
+        let _ = std::fs::remove_file(&secret_path);
+        let db_reopened = crate::database::Database::new(db_path.to_str().unwrap()).await.unwrap();
+        let restored_secret = resolve_jwt_secret(&db_reopened, None, &secret_path).await;
+        assert_eq!(restored_secret, secret);
+        assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), secret);
+        let state_after_upgrade = make_state(db_reopened, restored_secret);
+
+        assert!(authenticate(&headers_for(&token), &state_after_upgrade).await.is_ok());
+        assert!(authenticate(&headers_for(&past_exp_token), &state_after_upgrade).await.is_ok());
+        assert!(authenticate(&headers_for(&legacy_no_jti_token), &state_after_upgrade).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn legacy_secret_file_is_migrated_into_db_and_env_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("migrate-secret.sqlite3");
+        let secret_path = dir.path().join("api_jwt_secret");
+        std::fs::write(&secret_path, "  legacy-file-secret \n").unwrap();
+
+        let db = crate::database::Database::new(db_path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            resolve_jwt_secret(&db, None, &secret_path).await,
+            "legacy-file-secret"
+        );
+        assert_eq!(
+            db.get_server_config(API_JWT_SECRET_CONFIG_KEY).await.unwrap().as_deref(),
+            Some("legacy-file-secret")
+        );
+        assert_eq!(
+            resolve_jwt_secret(&db, Some("  env-override-secret ".to_owned()), &secret_path).await,
+            "env-override-secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_permanently_revokes_only_logged_out_token_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("logout-revoke.sqlite3");
+        let db = crate::database::Database::new(db_path.to_str().unwrap()).await.unwrap();
+        let account = db.create_account("alice", "hash", "Alice").await.unwrap();
+        let state = make_state(db, "test-secret".to_owned());
+
+        let token_a = issue_token(&account, &state.jwt_secret).unwrap();
+        let token_b = issue_token(&account, &state.jwt_secret).unwrap();
+        let legacy_token = encode(
+            &Header::new(Algorithm::HS256),
+            &json!({
+                "sub": account.id,
+                "username": account.username,
+                "exp": 1,
+                "iat": 1,
+            }),
+            &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
+        )
+        .unwrap();
+
+        assert_eq!(handle_logout(Extension(state.clone()), headers_for(&token_a)).await.status(), StatusCode::OK);
+        assert_eq!(handle_logout(Extension(state.clone()), headers_for(&legacy_token)).await.status(), StatusCode::OK);
+
+        assert!(authenticate(&headers_for(&token_a), &state).await.is_err());
+        assert!(authenticate(&headers_for(&legacy_token), &state).await.is_err());
+        assert!(authenticate(&headers_for(&token_b), &state).await.is_ok());
+
+        // Revocations survive server restart / upgrade.
+        drop(state);
+        let db_reopened = crate::database::Database::new(db_path.to_str().unwrap()).await.unwrap();
+        let restarted = make_state(db_reopened, "test-secret".to_owned());
+        assert!(authenticate(&headers_for(&token_a), &restarted).await.is_err());
+        assert!(authenticate(&headers_for(&legacy_token), &restarted).await.is_err());
+        assert!(authenticate(&headers_for(&token_b), &restarted).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn same_account_tickets_remain_short_lived_and_invalid_as_access_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tickets.sqlite3");
+        let db = crate::database::Database::new(db_path.to_str().unwrap()).await.unwrap();
+        let account = db.create_account("alice", "hash", "Alice").await.unwrap();
+        db.upsert_account_device(&account.id, "123456789", "PC", "Windows", "PC", "", Some(true))
+            .await
+            .unwrap();
+        let state = make_state(db, "test-secret".to_owned());
+        let access_token = issue_token(&account, &state.jwt_secret).unwrap();
+
+        let ticket = issue_same_account_ticket(&account.id, "123456789", "987654321", &state.jwt_secret).unwrap();
+        assert_eq!(
+            authenticate(&headers_for(&ticket), &state).await.unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let expired_ticket = encode(
+            &Header::new(Algorithm::HS256),
+            &SameAccountTicketClaims {
+                sub: account.id.clone(),
+                target_peer_id: "123456789".to_owned(),
+                requester_peer_id: "987654321".to_owned(),
+                purpose: SAME_ACCOUNT_TICKET_PURPOSE.to_owned(),
+                jti: "expired-ticket-jti".to_owned(),
+                exp: 1,
+                iat: 1,
+            },
+            &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
+        )
+        .unwrap();
+        let resp = handle_verify_same_account_ticket(
+            Extension(state.clone()),
+            headers_for(&access_token),
+            Json(VerifySameAccountTicketPayload {
+                ticket: expired_ticket,
+                target_peer_id: "123456789".to_owned(),
+                requester_peer_id: "987654321".to_owned(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

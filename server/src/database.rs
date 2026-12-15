@@ -145,6 +145,18 @@ impl Database {
                 selections_json text not null default '{}',
                 updated_at datetime not null default(current_timestamp)
             );
+            create table if not exists server_config (
+                key varchar(64) primary key not null,
+                value text not null,
+                updated_at datetime not null default(current_timestamp)
+            );
+            create table if not exists revoked_token (
+                jti varchar(128) primary key not null,
+                account_id varchar(64) not null default '',
+                token_version integer not null default 0,
+                revoked_at datetime not null default(current_timestamp)
+            );
+            create index if not exists index_revoked_token_account on revoked_token (account_id);
         ",
         )
         .execute(self.pool.get().await?.deref_mut())
@@ -292,6 +304,20 @@ impl Database {
         .bind(username)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        if res.rows_affected() > 0 {
+            if let Ok(Some(account)) = self.get_account_by_username(username).await {
+                if let Err(err) = sqlx::query(
+                    "delete from revoked_token where account_id = ? and token_version < ?",
+                )
+                .bind(&account.id)
+                .bind(account.token_version)
+                .execute(self.pool.get().await?.deref_mut())
+                .await
+                {
+                    log::warn!("Failed to prune revoked tokens for {}: {}", account.id, err);
+                }
+            }
+        }
         Ok(res.rows_affected() > 0)
     }
 
@@ -309,6 +335,18 @@ impl Database {
         .bind(token_version)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        if res.rows_affected() == 1 {
+            if let Err(err) = sqlx::query(
+                "delete from revoked_token where account_id = ? and token_version <= ?",
+            )
+            .bind(account_id)
+            .bind(token_version)
+            .execute(self.pool.get().await?.deref_mut())
+            .await
+            {
+                log::warn!("Failed to prune revoked tokens for {}: {}", account_id, err);
+            }
+        }
         Ok(res.rows_affected() == 1)
     }
 
@@ -321,6 +359,10 @@ impl Database {
             .execute(self.pool.get().await?.deref_mut())
             .await?;
         let _ = sqlx::query("delete from account_keymap where account_id = ?")
+            .bind(&account.id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        let _ = sqlx::query("delete from revoked_token where account_id = ?")
             .bind(&account.id)
             .execute(self.pool.get().await?.deref_mut())
             .await?;
@@ -469,6 +511,63 @@ impl Database {
         .await?;
         Ok(())
     }
+
+    pub async fn get_server_config(&self, key: &str) -> ResultType<Option<String>> {
+        let value = sqlx::query_scalar::<_, String>(
+            "select value from server_config where key = ?",
+        )
+        .bind(key)
+        .fetch_optional(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(value)
+    }
+
+    pub async fn set_server_config_if_absent(&self, key: &str, value: &str) -> ResultType<String> {
+        sqlx::query(
+            "insert into server_config(key, value, updated_at) values(?, ?, current_timestamp)
+             on conflict(key) do update set
+                value = case when trim(server_config.value) = '' then excluded.value else server_config.value end,
+                updated_at = case when trim(server_config.value) = '' then current_timestamp else server_config.updated_at end",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        let stored = self.get_server_config(key).await?;
+        let resolved = stored
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| value.to_owned());
+        Ok(resolved)
+    }
+
+    pub async fn revoke_token(
+        &self,
+        jti: &str,
+        account_id: &str,
+        token_version: i64,
+    ) -> ResultType<()> {
+        sqlx::query(
+            "insert or ignore into revoked_token(jti, account_id, token_version, revoked_at)
+             values(?, ?, ?, current_timestamp)",
+        )
+        .bind(jti)
+        .bind(account_id)
+        .bind(token_version)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn is_token_revoked(&self, jti: &str) -> ResultType<bool> {
+        let row = sqlx::query_scalar::<_, i64>(
+            "select 1 from revoked_token where jti = ?",
+        )
+        .bind(jti)
+        .fetch_optional(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(row.is_some())
+    }
 }
 
 #[cfg(test)]
@@ -490,6 +589,57 @@ mod tests {
         drop(db);
         let db = super::Database::new(path.to_str().unwrap()).await.unwrap();
         assert_eq!(db.get_account_by_id(&account.id).await.unwrap().unwrap().token_version, updated.token_version);
+    }
+
+    #[tokio::test]
+    async fn server_config_and_revoked_tokens_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config-revoked.sqlite3");
+        let url = path.to_str().unwrap();
+        let db = super::Database::new(url).await.unwrap();
+        let alice = db.create_account("alice", "hash-a", "Alice").await.unwrap();
+        let bob = db.create_account("bob", "hash-b", "Bob").await.unwrap();
+
+        assert_eq!(db.get_server_config("api_jwt_secret").await.unwrap(), None);
+        assert_eq!(
+            db.set_server_config_if_absent("api_jwt_secret", "first-secret").await.unwrap(),
+            "first-secret"
+        );
+        assert_eq!(
+            db.set_server_config_if_absent("api_jwt_secret", "second-secret").await.unwrap(),
+            "first-secret"
+        );
+
+        db.revoke_token("jti-alice-v1", &alice.id, alice.token_version).await.unwrap();
+        db.revoke_token("jti-alice-v2", &alice.id, alice.token_version + 1).await.unwrap();
+        db.revoke_token("jti-bob-v1", &bob.id, bob.token_version).await.unwrap();
+        assert!(db.is_token_revoked("jti-alice-v1").await.unwrap());
+        assert!(!db.is_token_revoked("jti-missing").await.unwrap());
+
+        drop(db);
+        let db = super::Database::new(url).await.unwrap();
+        assert_eq!(
+            db.get_server_config("api_jwt_secret").await.unwrap().as_deref(),
+            Some("first-secret")
+        );
+        assert!(db.is_token_revoked("jti-alice-v1").await.unwrap());
+        assert!(db.is_token_revoked("jti-alice-v2").await.unwrap());
+        assert!(db.is_token_revoked("jti-bob-v1").await.unwrap());
+
+        // Password change prunes only <= old token_version for alice.
+        assert!(db.change_account_password(&alice.id, alice.token_version, "hash-a2").await.unwrap());
+        assert!(!db.is_token_revoked("jti-alice-v1").await.unwrap());
+        assert!(db.is_token_revoked("jti-alice-v2").await.unwrap());
+        assert!(db.is_token_revoked("jti-bob-v1").await.unwrap());
+
+        // CLI password update prunes remaining < new token_version for alice.
+        assert!(db.update_account_password("alice", "hash-a3").await.unwrap());
+        assert!(!db.is_token_revoked("jti-alice-v2").await.unwrap());
+        assert!(db.is_token_revoked("jti-bob-v1").await.unwrap());
+
+        // Account deletion removes bob's revoked tokens too.
+        assert!(db.delete_account_by_username("bob").await.unwrap());
+        assert!(!db.is_token_revoked("jti-bob-v1").await.unwrap());
     }
 
     #[tokio::test]
