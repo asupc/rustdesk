@@ -560,7 +560,8 @@ pub fn temp_ignore_displays_changed() -> SimpleCallOnReturn {
 pub(super) fn check_display_changed(
     ndisplay: usize,
     idx: usize,
-    (x, y, w, h): (i32, i32, usize, usize),
+    bounds: (i32, i32, usize, usize),
+    display_name: Option<&str>,
 ) -> Option<DisplayInfo> {
     #[cfg(target_os = "linux")]
     {
@@ -579,11 +580,32 @@ pub(super) fn check_display_changed(
     if ndisplay != lock.displays.len() {
         return Some(d.clone());
     }
-    if !(d.x == x && d.y == y && d.width == w as i32 && d.height == h as i32) {
-        Some(d.clone())
-    } else {
-        None
-    }
+    display_output_changed(d, bounds, display_name).then(|| d.clone())
+}
+
+fn display_output_changed(
+    display: &DisplayInfo,
+    (x, y, w, h): (i32, i32, usize, usize),
+    display_name: Option<&str>,
+) -> bool {
+    let bounds_changed =
+        (display.x, display.y, display.width, display.height) != (x, y, w as i32, h as i32);
+    bounds_changed || display_name.is_some_and(|name| display.name != name)
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_display_with_the_same_bounds_requires_capture_restart() {
+    let display = DisplayInfo {
+        width: 1920,
+        height: 1080,
+        name: "replacement".into(),
+        ..Default::default()
+    };
+    let bounds = (0, 0, 1920, 1080);
+    assert!(display_output_changed(&display, bounds, Some("original")));
+    assert!(!display_output_changed(&display, bounds, Some("replacement")));
+    assert!(!display_output_changed(&display, bounds, None));
 }
 
 #[inline]

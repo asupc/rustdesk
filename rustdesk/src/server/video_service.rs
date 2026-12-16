@@ -403,6 +403,8 @@ pub(super) struct CapturerInfo {
     pub current: usize,
     #[cfg(windows)]
     pub is_headless: bool,
+    #[cfg(windows)]
+    display_name: Option<String>,
     pub privacy_mode_id: i32,
     pub _capturer_privacy_mode_id: i32,
     pub capturer: Box<dyn TraitCapturer>,
@@ -538,6 +540,8 @@ fn get_capturer_monitor(
         current,
         #[cfg(windows)]
         is_headless,
+        #[cfg(windows)]
+        display_name: Some(name),
         privacy_mode_id,
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
         capturer,
@@ -581,6 +585,8 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         current,
         #[cfg(windows)]
         is_headless: false,
+        #[cfg(windows)]
+        display_name: None,
         privacy_mode_id,
         _capturer_privacy_mode_id: privacy_mode_id,
         capturer,
@@ -963,6 +969,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                             c.set_gdi();
                             if c.is_gdi() {
                                 log::info!("No image, fall back to gdi");
+                            } else if vs.source.is_monitor() {
+                                bail!("Failed to create GDI fallback after capture stalled");
                             } else {
                                 hbb_common::throttled_log!(
                                     Duration::from_secs(10), warn,
@@ -1059,7 +1067,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         );
                         dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
-                    c.set_gdi();
+                    if !c.set_gdi() && vs.source.is_monitor() {
+                        return Err(err.into());
+                    }
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
                 }
@@ -1470,6 +1480,10 @@ fn try_broadcast_display_changed(
         cap.ndisplay,
         cap.current,
         (cap.origin.0, cap.origin.1, cap.width, cap.height),
+        #[cfg(windows)]
+        cap.display_name.as_deref(),
+        #[cfg(not(windows))]
+        None,
     ) {
         log::info!("Display {} changed", display);
         if let Some(msg_out) =

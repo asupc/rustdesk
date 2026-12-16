@@ -451,6 +451,7 @@ pub fn get_sound_inputs() -> Vec<String> {
     a
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
 #[inline]
 pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
@@ -1143,6 +1144,7 @@ pub enum DeployResult {
 }
 
 impl DeployResult {
+    #[cfg(target_os = "android")]
     pub fn message(&self) -> String {
         match self {
             Self::Ok => "".to_owned(),

@@ -16,6 +16,8 @@ import 'package:flutter_hbb/desktop/screen/desktop_port_forward_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_remote_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_terminal_screen.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
+import 'package:flutter_hbb/desktop/widgets/uu_desktop_home.dart'
+    show showUuServiceUpgradePrompt;
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -158,9 +160,9 @@ void runMainApp(bool startService, {bool startHidden = false}) async {
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
-    if (startHidden ||
-        handledByUniLinks ||
-        handleUriLink(cmdArgs: kBootArgs)) {
+    final keepHidden =
+        startHidden || handledByUniLinks || handleUriLink(cmdArgs: kBootArgs);
+    if (keepHidden) {
       windowManager.hide();
     } else {
       windowManager.show();
@@ -172,6 +174,14 @@ void runMainApp(bool startService, {bool startHidden = false}) async {
     windowManager.setTitle(getWindowName());
     // Do not use `windowManager.setResizable()` here.
     setResizable(!bind.isIncomingOnly());
+    if (!keepHidden && isWindows &&
+        Platform.environment['RUSTDESK_PORTABLE_EXE_PATH']?.isNotEmpty == true) {
+      await WidgetsBinding.instance.endOfFrame;
+      final context = globalKey.currentContext;
+      if (context != null) {
+        await showUuServiceUpgradePrompt(context);
+      }
+    }
   });
 }
 

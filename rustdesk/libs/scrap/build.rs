@@ -226,9 +226,27 @@ fn ffmpeg() {
 }
 */
 
+fn rustc_supports_check_cfg() -> bool {
+    let rustc = match env::var("RUSTC") {
+        Ok(rustc) => rustc,
+        Err(_) => return false,
+    };
+    let output = match std::process::Command::new(rustc).arg("--version").output() {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    let version = String::from_utf8_lossy(&output.stdout);
+    let mut parts = version.split_whitespace().nth(1).unwrap_or("").split('.');
+    let major = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor) >= (1, 80)
+}
+
 fn main() {
     // in this crate, these are also valid configurations
-    println!("cargo:rustc-check-cfg=cfg(dxgi,quartz,x11)");
+    if rustc_supports_check_cfg() {
+        println!("cargo:rustc-check-cfg=cfg(dxgi,quartz,x11)");
+    }
 
     // there is problem with cfg(target_os) in build.rs, so use our workaround
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();

@@ -19,6 +19,43 @@ import '../pages/desktop_tab_page.dart';
 import '../../mobile/widgets/dialog.dart' show showServerSettings;
 import 'uu_design.dart';
 
+Future<void> showUuServiceUpgradePrompt(BuildContext context) async {
+  if (bind.isDisableInstallation() ||
+      !bind.mainIsInstalled() ||
+      !bind.mainIsInstalledLowerVersion()) {
+    return;
+  }
+
+  const promptKey = 'uu-service-upgrade-prompt-build';
+  final buildDate = await bind.mainGetBuildDate();
+  if (!context.mounted || bind.mainGetLocalOption(key: promptKey) == buildDate) {
+    return;
+  }
+
+  final confirmed = showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('升级系统服务'),
+      content: const Text('已安装的 Windows 系统服务比当前便携版旧。是否现在升级？升级可能中断当前连接。'),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: const Text('稍后'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(dialogContext).pop(true),
+          child: const Text('立即升级'),
+        ),
+      ],
+    ),
+  );
+  await bind.mainSetLocalOption(key: promptKey, value: buildDate);
+  if (await confirmed == true) {
+    await rustDeskWinManager.closeAllSubWindows();
+    bind.mainUpdateMe();
+  }
+}
+
 /// 弹窗：账号登录（仅支持服务端管理员创建的账号，不开放客户端注册）。
 Future<void> showUuAuthDialog(BuildContext context) async {
   final userCtrl = TextEditingController(

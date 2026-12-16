@@ -28,6 +28,7 @@ class _Binding extends Fake implements RustdeskImpl {
   bool installed = false;
   bool installedLowerVersion = false;
   bool installedDaemon = false;
+  String buildDate = 'build-a';
   int gotoInstallCalls = 0;
   int updateMeCalls = 0;
   int startServiceCalls = 0;
@@ -74,6 +75,9 @@ class _Binding extends Fake implements RustdeskImpl {
     gotoInstallCalls += 1;
     return true;
   }
+
+  @override
+  Future<String> mainGetBuildDate({dynamic hint}) async => buildDate;
 
   @override
   bool mainUpdateMe({dynamic hint}) {
@@ -419,6 +423,42 @@ void main() {
       ),
       isTrue,
     );
+  });
+
+  testWidgets('asks once per build before upgrading an older Windows service',
+      (tester) async {
+    final navigatorKey = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(navigatorKey: navigatorKey, home: const SizedBox()),
+    );
+    final context = navigatorKey.currentContext!;
+    final title = find.text('升级系统服务');
+    binding.installed = true;
+    await showUuServiceUpgradePrompt(context);
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+
+    binding.installedLowerVersion = true;
+    final firstPrompt = showUuServiceUpgradePrompt(context);
+    await tester.pumpAndSettle();
+    expect(title, findsOneWidget);
+    expect(binding.updateMeCalls, 0);
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    await firstPrompt;
+    await showUuServiceUpgradePrompt(context);
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(binding.updateMeCalls, 0);
+
+    binding.buildDate = 'build-b';
+    final nextPrompt = showUuServiceUpgradePrompt(context);
+    await tester.pumpAndSettle();
+    expect(title, findsOneWidget);
+    await tester.tap(find.text('立即升级'));
+    await tester.pumpAndSettle();
+    await nextPrompt;
+    expect(binding.updateMeCalls, 1);
   });
 
   testWidgets(
