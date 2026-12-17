@@ -2173,7 +2173,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private void applyKeyMapping() {
         if (keyMappingEnabled && keyMappingStore.current().gamepad && !virtualGamepadSupported) {
             keyMappingStore.select(keyMappingStore.builtin());
-            toast("当前被控端未启用虚拟手柄，已应用默认方案");
+            toast("当前被控端未启用虚拟手柄，已应用编码常用方案");
         }
         remote.resetInput();
         updateKeyMappingPage();

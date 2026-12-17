@@ -523,7 +523,7 @@ final class KeyMappingPlan {
             try (InputStream input = context.getAssets().open("vkplan/default_vk_plan.json")) {
                 plan = decode(readText(input));
             } catch (IOException | JSONException | IllegalArgumentException error) {
-                plan = new KeyMappingPlan("默认方案");
+                plan = new KeyMappingPlan("编码常用");
             }
             plan.id = DEFAULT_ID;
             builtin = plan;
