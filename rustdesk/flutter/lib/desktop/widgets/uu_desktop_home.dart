@@ -1518,11 +1518,12 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
     final p = UuPalette.of(context);
     final displayId = formatUuPeerId(dev.id);
     final isLocal = dev.id == normalizeUuPeerId(gFFI.serverModel.serverId.text);
+    final canConnect = !isLocal && dev.online;
     return InkWell(
-      onTap: isLocal
-          ? null
-          : () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
-      hoverColor: p.cardHover,
+      onTap: canConnect
+          ? () => gFFI.accountSyncModel.connectToDevice(context, dev.id)
+          : null,
+      hoverColor: canConnect ? p.cardHover : Colors.transparent,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
         child: Row(
@@ -1608,22 +1609,31 @@ class _UuDesktopDevicePaneState extends State<UuDesktopDevicePane> {
             ),
             if (!isLocal) ...[
               const SizedBox(width: 10),
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => gFFI.accountSyncModel.connectToDevice(context, dev.id),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: p.tint,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    '连接',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: p.blue,
+              Tooltip(
+                message: dev.online ? '' : '设备已离线，无法连接',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  mouseCursor: dev.online
+                      ? SystemMouseCursors.click
+                      : SystemMouseCursors.forbidden,
+                  onTap: dev.online
+                      ? () =>
+                          gFFI.accountSyncModel.connectToDevice(context, dev.id)
+                      : null,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: dev.online ? p.tint : p.neutralTint,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '连接',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: dev.online ? p.blue : p.hint,
+                      ),
                     ),
                   ),
                 ),

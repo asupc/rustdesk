@@ -379,7 +379,7 @@ public final class HomeView extends LinearLayout {
 
     private record BadgeStyle(String text, String description, int color, int background) {}
 
-    private record PeerItem(View view, TextView badge, String description) {}
+    private record PeerItem(View view, TextView badge, View arrow, String description) {}
 
     void markPeerStatusesChecking() {
         for (Map.Entry<String, PeerItem> entry : peerItems.entrySet()) {
@@ -430,10 +430,15 @@ public final class HomeView extends LinearLayout {
             case CHECKING -> new BadgeStyle("检测中", "正在检测在线状态", BLUE, TINT);
             case UNKNOWN -> new BadgeStyle("状态未知", "在线状态未知", SECONDARY, NEUTRAL_TINT);
         };
+        boolean offline = status == NativeSession.PeerStatus.OFFLINE;
         item.badge().setText(style.text());
         item.badge().setTextColor(style.color());
         item.badge().setBackground(shape(style.background(), 8));
-        item.view().setContentDescription(item.description() + "，" + style.description());
+        item.view().setClickable(!offline);
+        item.view().setBackground(offline ? null : touch(Color.TRANSPARENT, 0));
+        item.arrow().setAlpha(offline ? 0.28f : 1f);
+        item.view().setContentDescription(item.description() + "，" + style.description()
+                + (offline ? "，不可连接" : ""));
     }
 
     /** 在界面线程更新最近记录，按调用方给出的顺序展示。 */
@@ -507,15 +512,19 @@ public final class HomeView extends LinearLayout {
         trailing.addView(badge, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         LayoutParams arrowParams = new LayoutParams(dp(24), dp(24));
         arrowParams.topMargin = dp(3);
-        trailing.addView(glyph(Symbol.CHEVRON, SECONDARY, 16), arrowParams);
+        View arrow = glyph(Symbol.CHEVRON, SECONDARY, 16);
+        trailing.addView(arrow, arrowParams);
         LayoutParams trailingParams = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
         trailingParams.gravity = Gravity.TOP;
         item.addView(trailing, trailingParams);
-        PeerItem peerItem = new PeerItem(item, badge,
+        PeerItem peerItem = new PeerItem(item, badge, arrow,
                 "连接设备 " + (hasName ? deviceName + "，设备 ID " + id : id));
         peerItems.put(id, peerItem);
+        item.setOnClickListener(view -> {
+            if (peerStatuses.get(id) == NativeSession.PeerStatus.OFFLINE) return;
+            actions.connect(id);
+        });
         updatePeerStatus(peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN), peerItem);
-        item.setOnClickListener(view -> actions.connect(id));
         item.setOnLongClickListener(anchor -> {
             PopupMenu menu = new PopupMenu(getContext(), anchor, Gravity.END);
             menu.getMenu().add(0, 1, 0, "重命名");
