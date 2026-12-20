@@ -525,6 +525,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             }
             case "reconnecting_after_restart", "reconnecting_after_abort", "reconnecting_after_resume",
                     "reconnecting_after_disconnect" -> {
+                triedSameAccountTicket = false;
                 cancelWindowsLogin();
                 windowsLoginAttempted = false;
                 lastWindowsLoginAt = 0;

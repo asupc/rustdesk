@@ -16,6 +16,7 @@ tablet_patch="$project_dir/native/rustdesk-tablet-protocol.patch"
 mapping_protocol="$project_dir/native/rustdesk-key-mapping-protocol.patch"
 mapping_android="$project_dir/native/rustdesk-key-mapping-android.patch"
 picture_android="$project_dir/native/rustdesk-picture-android.patch"
+relay_android="$project_dir/native/rustdesk-relay-android.patch"
 
 rustdesk_commit=95cca3f661f635b3cc85c04935fe8d96d8f432ef
 hbb_common_path=libs/hbb_common
@@ -86,7 +87,7 @@ cd -- "$source_dir"
 GIT_CEILING_DIRECTORIES="$build_dir" git apply --verbose "$tablet_patch" "$jni_patch"
 GIT_CEILING_DIRECTORIES="$build_dir" git apply --verbose "$account_ticket_patch"
 GIT_CEILING_DIRECTORIES="$build_dir" git apply --verbose "$mapping_protocol" "$mapping_android"
-GIT_CEILING_DIRECTORIES="$build_dir" git apply --verbose "$picture_android"
+GIT_CEILING_DIRECTORIES="$build_dir" git apply --verbose "$picture_android" "$relay_android"
 # 源码每次重新导出，刷新 Cargo.toml 的时间戳以便 build.rs 重建 src/version.rs。
 touch -- Cargo.toml
 

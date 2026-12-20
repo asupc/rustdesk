@@ -1,0 +1,221 @@
+diff --git a/src/client.rs b/src/client.rs
+index 8539e2d..5fbc9a5 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -116,6 +116,11 @@ const MAX_DECODE_FAIL_COUNTER: usize = 3;
+ 
+ pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
+ pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
++const PUNCH_ATTEMPT_TIMEOUTS_MS: &[u64] = &[800, 1600, 3000, 6000];
++
++pub(crate) fn punch_attempt_timeouts_ms() -> &'static [u64] {
++    PUNCH_ATTEMPT_TIMEOUTS_MS
++}
+ pub const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
+ pub const REQUIRE_2FA: &'static str = "2FA Required";
+ pub const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
+@@ -970,7 +975,10 @@ impl Client {
+             .unwrap_or_default();
+         let mut webrtc_sdp_answer = String::new();
+         let mut pending_webrtc_ice = Vec::<String>::new();
+-        'punch_attempts: for i in 1..=3 {
++        'punch_attempts: for (idx, &attempt_timeout_ms) in
++            punch_attempt_timeouts_ms().iter().enumerate()
++        {
++            let i = idx + 1;
+             log::info!(
+                 "#{} {} punch attempt with {}, id: {}",
+                 i,
+@@ -980,7 +988,7 @@ impl Client {
+             );
+             socket.send(&msg_out).await?;
+             // below timeout should not bigger than hbbs's connection timeout.
+-            let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
++            let attempt_deadline = Instant::now() + Duration::from_millis(attempt_timeout_ms);
+             loop {
+                 let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+                 if remaining.is_zero() {
+@@ -1120,10 +1128,22 @@ impl Client {
+                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
+                         // the raced create_relay already consumed the original uuid pairing.
+                         let relay_server_rr = rr.relay_server.clone();
++                        let dial_relay_server = Self::resolve_effective_relay_server(
++                            &rr.relay_server,
++                            &Config::get_option("relay-server"),
++                            &rendezvous_server,
++                        );
++                        if dial_relay_server != rr.relay_server.trim() {
++                            log::info!(
++                                "Overriding non-global peer relay server {} with {}",
++                                rr.relay_server,
++                                dial_relay_server
++                            );
++                        }
+                         let fut = Self::create_relay(
+                             &peer,
+                             rr.uuid,
+-                            rr.relay_server,
++                            dial_relay_server,
+                             &key,
+                             conn_type,
+                             my_addr.is_ipv4(),
+@@ -1842,7 +1862,98 @@ impl Client {
+         if !succeed {
+             bail!("Timeout");
+         }
+-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
++        let dial_relay_server = Self::resolve_effective_relay_server(
++            &relay_server,
++            &Config::get_option("relay-server"),
++            rendezvous_server,
++        );
++        if dial_relay_server != relay_server.trim() {
++            log::info!(
++                "Overriding non-global request_relay server {} with {}",
++                relay_server,
++                dial_relay_server
++            );
++        }
++        Self::create_relay(peer, uuid, dial_relay_server, key, conn_type, ipv4).await
++    }
++
++    fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
++        match ip {
++            std::net::IpAddr::V4(v4) => {
++                v4.is_private()
++                    || v4.is_loopback()
++                    || v4.is_link_local()
++                    || v4.is_unspecified()
++                    || v4.is_broadcast()
++            }
++            std::net::IpAddr::V6(v6) => {
++                let segs = v6.segments();
++                if segs[..6] == [0, 0, 0, 0, 0, 0xffff] {
++                    let mapped = std::net::Ipv4Addr::new(
++                        (segs[6] >> 8) as u8,
++                        segs[6] as u8,
++                        (segs[7] >> 8) as u8,
++                        segs[7] as u8,
++                    );
++                    return Self::is_non_global_ip(std::net::IpAddr::V4(mapped));
++                }
++                v6.is_loopback()
++                    || v6.is_unspecified()
++                    || (segs[0] & 0xfe00) == 0xfc00
++                    || (segs[0] & 0xffc0) == 0xfe80
++            }
++        }
++    }
++
++    fn extract_host_from_addr(addr: &str) -> &str {
++        let mut s = addr.trim();
++        for scheme in ["wss://", "ws://", "https://", "http://"] {
++            if let Some(rest) = s.strip_prefix(scheme) {
++                s = rest;
++                break;
++            }
++        }
++        if let Some((host_port, _)) = s.split_once('/') {
++            s = host_port;
++        }
++        if let Some(rest) = s.strip_prefix('[') {
++            if let Some((host, _)) = rest.split_once(']') {
++                return host;
++            }
++        }
++        if let Some((host, port)) = s.rsplit_once(':') {
++            if !host.contains(':') && port.parse::<u16>().is_ok() {
++                return host;
++            }
++        }
++        s
++    }
++
++    fn is_non_global_ip_host(addr: &str) -> bool {
++        Self::extract_host_from_addr(addr)
++            .parse::<std::net::IpAddr>()
++            .map(Self::is_non_global_ip)
++            .unwrap_or(false)
++    }
++
++    pub(crate) fn resolve_effective_relay_server(
++        reported_relay: &str,
++        configured_relay: &str,
++        rendezvous_server: &str,
++    ) -> String {
++        let reported = reported_relay.trim();
++        if !reported.is_empty() && !Self::is_non_global_ip_host(reported) {
++            return reported.to_owned();
++        }
++        let configured = configured_relay.trim();
++        if !configured.is_empty() && !Self::is_non_global_ip_host(configured) {
++            return configured.to_owned();
++        }
++        let rendezvous = rendezvous_server.trim();
++        if !rendezvous.is_empty() && !Self::is_non_global_ip_host(rendezvous) {
++            return crate::increase_port(rendezvous, 1);
++        }
++        reported.to_owned()
+     }
+ 
+     /// Create a relay connection to the server.
+@@ -5954,3 +6065,59 @@ mod kx_tests {
+         assert!(!seen.decrypted && !decrypted);
+     }
+ }
++
++#[cfg(test)]
++mod uu_android_relay_tests {
++    use super::*;
++
++    #[test]
++    fn resolve_effective_relay_server_rewrites_private_ip_for_external_clients() {
++        assert_eq!(
++            Client::resolve_effective_relay_server(
++                "192.168.1.71",
++                "",
++                "rustdesk.678120.cn:21116"
++            ),
++            "rustdesk.678120.cn:21117"
++        );
++        assert_eq!(
++            Client::resolve_effective_relay_server(
++                "192.168.1.71:21117",
++                "rustdesk.678120.cn",
++                "rustdesk.678120.cn:21116"
++            ),
++            "rustdesk.678120.cn"
++        );
++        assert_eq!(
++            Client::resolve_effective_relay_server(
++                "rustdesk.678120.cn",
++                "",
++                "rustdesk.678120.cn:21116"
++            ),
++            "rustdesk.678120.cn"
++        );
++        assert_eq!(
++            Client::resolve_effective_relay_server("192.168.1.71", "", "192.168.1.71:21116"),
++            "192.168.1.71"
++        );
++        assert_eq!(
++            Client::resolve_effective_relay_server(
++                "[fd00::1]:21117",
++                "",
++                "rustdesk.678120.cn:21116"
++            ),
++            "rustdesk.678120.cn:21117"
++        );
++    }
++
++    #[test]
++    fn punch_attempt_backoff_starts_fast_and_covers_hbbs_window() {
++        let timeouts = punch_attempt_timeouts_ms();
++        assert!(!timeouts.is_empty());
++        assert!(timeouts[0] <= 1000);
++        for pair in timeouts.windows(2) {
++            assert!(pair[0] < pair[1]);
++        }
++        assert!(timeouts.iter().sum::<u64>() >= 10_000);
++    }
++}
