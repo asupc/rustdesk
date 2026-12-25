@@ -46,6 +46,8 @@ function Build-Exe {
         $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
         $env:RUSTUP_TOOLCHAIN = '1.75.0'
     }
+    # build.py 硬编码读取 target/release，打包 release 固定用本地目录，避开全局 CARGO_TARGET_DIR
+    $env:CARGO_TARGET_DIR = Join-Path $root 'rustdesk\target'
     $missing = @()
     foreach ($cmd in 'flutter','cargo','python3','pip3','cmake') {
         if (!(Get-Command $cmd -ErrorAction SilentlyContinue) -or (Get-Command $cmd).Source -like '*\WindowsApps\python3.exe') { $missing += $cmd }
