@@ -125,14 +125,45 @@ class FrameProbe:
         return min(pixels), max(pixels), len(self.frames)
 
 
+def parse_host_port(raw, default_port):
+    text = (raw or "").strip()
+    for scheme in ("http://", "https://"):
+        if text.lower().startswith(scheme):
+            text = text[len(scheme):].strip()
+            break
+    text = text.split("/", 1)[0].strip()
+    if text.startswith("["):
+        end = text.find("]")
+        if end != -1:
+            host = text[1:end]
+            rest = text[end + 1:]
+            if rest.startswith(":") and rest[1:].isdigit():
+                port = int(rest[1:])
+                if 1 <= port <= 65535:
+                    return host, port
+            return host, default_port
+    if text.count(":") == 1:
+        host, _, port_text = text.partition(":")
+        if port_text.isdigit():
+            port = int(port_text)
+            if 1 <= port <= 65535:
+                return host, port
+        return host, default_port
+    return text, default_port
+
+
+def format_host_port(host, port):
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def run(args, rv, msg):
     config_dir = Path(args.config_dir)
     local = tomllib.loads((config_dir / "RustDesk_local.toml").read_text(encoding="utf-8"))
     options = tomllib.loads((config_dir / "RustDesk2.toml").read_text(encoding="utf-8"))["options"]
     token = local.get("options", {}).get("access_token", "")
-    host = options["custom-rendezvous-server"].split(":")[0]
+    host, id_port = parse_host_port(options.get("custom-rendezvous-server", ""), 21116)
     server_key = options["key"]
-    base = options.get("api-server") or f"http://{host}:21114"
+    base = options.get("api-server") or f"http://{format_host_port(host, id_port - 2)}"
 
     def api(method, path, body=None):
         data = None if body is None else json.dumps(body).encode()
@@ -145,7 +176,7 @@ def run(args, rv, msg):
     report("account_devices", credential_available=bool(token),
         devices=[{"id": d["id"], "online": d["online"]} for d in devices])
     ids = list(dict.fromkeys([args.target_id] + [d["id"] for d in devices]))
-    with socket.create_connection((host, 21115), timeout=12) as stream:
+    with socket.create_connection((host, id_port - 1), timeout=12) as stream:
         send(stream, rv.RendezvousMessage(online_request=rv.OnlineRequest(peers=ids)).SerializeToString())
         response = rv.RendezvousMessage.FromString(receive(stream))
         states = response.online_response.states
@@ -180,7 +211,7 @@ def run(args, rv, msg):
         if token and not args.use_local_password:
             ticket = api("POST", "/api/account/same-account-ticket", {
                 "target_peer_id": args.target_id, "requester_peer_id": requester})["ticket"]
-        with socket.create_connection((host, 21116), timeout=12) as stream:
+        with socket.create_connection((host, id_port), timeout=12) as stream:
             send(stream, rv.RendezvousMessage(punch_hole_request=rv.PunchHoleRequest(
                 id=args.target_id, nat_type=2, licence_key=server_key, force_relay=True,
                 version="1.5.5")).SerializeToString())
@@ -197,21 +228,30 @@ def run(args, rv, msg):
             if initial.relay_response.refuse_reason:
                 raise RuntimeError("Peer refused relay request")
             relay_uuid = str(uuid.UUID(initial.relay_response.uuid))
+            reported_relay = initial.relay_response.relay_server
             report("rendezvous_relay", accepted=True, peer_identity_verified=True,
                    reused_initial_response=True)
         else:
             relay_uuid = str(uuid.uuid4())
-            with socket.create_connection((host, 21116), timeout=12) as stream:
+            with socket.create_connection((host, id_port), timeout=12) as stream:
                 send(stream, rv.RendezvousMessage(request_relay=rv.RequestRelay(
-                    id=args.target_id, uuid=relay_uuid, relay_server=host, secure=True)).SerializeToString())
+                    id=args.target_id, uuid=relay_uuid,
+                    relay_server=format_host_port(host, id_port + 1), secure=True)).SerializeToString())
                 reply = rv.RendezvousMessage.FromString(receive(stream))
                 if reply.WhichOneof("union") != "relay_response" or reply.relay_response.refuse_reason:
                     raise RuntimeError("hbbs did not accept relay request")
+                reported_relay = reply.relay_response.relay_server
                 report("rendezvous_relay", accepted=True, peer_identity_verified=True)
+
+        relay_raw = (reported_relay or "").strip() or (options.get("relay-server") or "").strip()
+        if relay_raw:
+            relay_host, relay_port = parse_host_port(relay_raw, id_port + 1)
+        else:
+            relay_host, relay_port = host, id_port + 1
 
         selected = False
         info = None
-        with socket.create_connection((host, 21117), timeout=12) as stream:
+        with socket.create_connection((relay_host, relay_port), timeout=12) as stream:
             send(stream, rv.RendezvousMessage(request_relay=rv.RequestRelay(
                 id=args.target_id, uuid=relay_uuid, licence_key=server_key)).SerializeToString())
             signed = msg.Message.FromString(receive(stream))
