@@ -131,8 +131,40 @@ class UuColors {
   static const Color neutralTint = Color(0xFFE9EDF3);
 }
 
+/// 契约 2：去所有空白 -> 取首个 @ 前部分 -> 去末尾 /r 或 \r（不区分大小写）-> trim。
 String normalizeUuPeerId(String raw) {
-  return raw.replaceAll(RegExp(r'\s+'), '');
+  var s = raw.replaceAll(RegExp(r'\s+'), '');
+  final at = s.indexOf('@');
+  if (at >= 0) s = s.substring(0, at);
+  if (s.length >= 2) {
+    final tail = s.substring(s.length - 2).toLowerCase();
+    if (tail == '/r' || tail == r'\r') {
+      s = s.substring(0, s.length - 2);
+    }
+  }
+  return s.trim();
+}
+
+/// 合法设备 ID：规范化后 1..=64 位 ASCII 字母或数字（IP、带 @ 后缀未剥等返回 false）。
+bool isValidUuPeerId(String peerId) {
+  return RegExp(r'^[A-Za-z0-9]{1,64}$').hasMatch(normalizeUuPeerId(peerId));
+}
+
+/// 目标是否为本机 ID 或回环地址（比较前剥离 @server、/r、\r 后缀与空白）。
+bool isUuSelfOrLoopbackTarget(String rawId, String myId) {
+  final clean = normalizeUuPeerId(rawId);
+  if (clean.isEmpty) return false;
+  final self = normalizeUuPeerId(myId);
+  if (self.isNotEmpty && clean.toLowerCase() == self.toLowerCase()) {
+    return true;
+  }
+  final lower = clean.toLowerCase();
+  return lower == 'localhost' ||
+      lower == 'localhost.' ||
+      lower.startsWith('127.') ||
+      lower == '::1' ||
+      lower == '0:0:0:0:0:0:0:1' ||
+      lower.startsWith('[::1]');
 }
 
 String formatUuPeerId(String raw) {

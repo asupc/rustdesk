@@ -803,9 +803,10 @@ fn import_config(path: &str) {
     }
     if let Some(local_path) = derive_local_config_path(path) {
         if let Some(token) = extract_imported_access_token(&local_path) {
-            LocalConfig::set_option("access_token".to_owned(), token.clone());
-            LocalConfig::set_option("uu-account-token".to_owned(), token);
-            log::info!("imported account access token into service local config");
+            // In GUI writes per-user LocalConfig and IPC-pushes to service; in --server updates memory only.
+            crate::ui_interface::set_local_option("access_token".to_owned(), token.clone());
+            crate::ui_interface::set_local_option("uu-account-token".to_owned(), token);
+            log::info!("imported account access token");
         }
     }
 }

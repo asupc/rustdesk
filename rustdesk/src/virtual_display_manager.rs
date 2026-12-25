@@ -1,5 +1,11 @@
 use base::platform::windows::is_windows_version_or_greater;
-use hbb_common::{bail, ResultType};
+use hbb_common::{anyhow, bail, ResultType};
+
+const PLUG_IN_THROTTLED_ERR: &str = "Plugging in too frequently.";
+
+pub fn is_plug_in_throttled(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.to_string() == PLUG_IN_THROTTLED_ERR)
+}
 
 // This string is defined here.
 //  https://github.com/rustdesk-org/RustDeskIddDriver/blob/b370aad3f50028b039aad211df60c8051c4a64d6/RustDeskIddDriver/RustDeskIddDriver.inf#LL73C1-L73C40
@@ -562,9 +568,23 @@ pub mod amyuni_idd {
 
     pub fn reset_all() -> ResultType<()> {
         let _ = crate::privacy_mode::turn_off_privacy(0, None);
-        let _ = plug_out_monitor(super::IDD_PLUG_OUT_ALL_INDEX, true, false);
-        *LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap() = None;
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let before = get_monitor_count();
+            if before == 0 {
+                *LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap() = None;
+                VIRTUAL_DISPLAY_COUNT.store(0, atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("Timed out resetting virtual displays ({before} still attached).");
+            }
+            // The driver removes one monitor per unplug IOCTL without a monitor index.
+            plug_monitor_(false, Some(Duration::from_secs(3)))?;
+            if get_monitor_count() >= before {
+                bail!("Virtual display is still attached after reset request.");
+            }
+        }
     }
 
     #[inline]
@@ -665,14 +685,14 @@ pub mod amyuni_idd {
     }
 
     pub fn plug_in_headless() -> ResultType<()> {
-        let mut tm = LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap();
-        if let Some(tm) = &mut *tm {
-            if tm.elapsed() < Duration::from_secs(3) {
-                bail!("Plugging in too frequently.");
+        {
+            let tm = LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap();
+            if let Some(tm) = &*tm {
+                if tm.elapsed() < Duration::from_secs(3) {
+                    bail!("{}", super::PLUG_IN_THROTTLED_ERR);
+                }
             }
         }
-        *tm = Some(Instant::now());
-        drop(tm);
 
         let mut is_async = false;
         let installed_now = match check_install_driver(&mut is_async) {
@@ -683,6 +703,9 @@ pub mod amyuni_idd {
             }
         };
 
+        // Record the throttle timestamp only when the plug IOCTL is about to be sent,
+        // so pre-driver failures and throttled skips do not extend the cooldown.
+        *LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap() = Some(Instant::now());
         plug_in_monitor_(
             true,
             is_async || installed_now,
@@ -1293,6 +1316,7 @@ mod headless_topology {
         virtual_display: bool,
     }
 
+    #[derive(Clone)]
     pub struct HeadlessDisplayTopology {
         displays: Vec<SavedDisplayMode>,
     }
@@ -1380,28 +1404,26 @@ mod headless_topology {
         }
     }
 
-    fn restore_modes(displays: &[SavedDisplayMode]) -> i32 {
-        for display in displays.iter().filter(|d| !d.virtual_display) {
+    fn restore_modes(displays: &[SavedDisplayMode]) -> ResultType<()> {
+        let mut failed = Vec::new();
+        for display in displays
+            .iter()
+            .filter(|d| !d.virtual_display)
+            .chain(displays.iter().filter(|d| d.virtual_display))
+        {
             let rc = apply_mode(display, display.dm.clone(), display.primary);
             if rc != DISP_CHANGE_SUCCESSFUL {
-                log::warn!(
-                    "Failed to restore display {} mode: {}",
-                    display_name(&display.name),
-                    rc
-                );
+                failed.push(format!("{} ({})", display_name(&display.name), rc));
             }
         }
-        for display in displays.iter().filter(|d| d.virtual_display) {
-            let rc = apply_mode(display, display.dm.clone(), display.primary);
-            if rc != DISP_CHANGE_SUCCESSFUL {
-                log::warn!(
-                    "Failed to restore virtual display {} mode: {}",
-                    display_name(&display.name),
-                    rc
-                );
-            }
+        let rc = commit(0);
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            bail!("Failed to apply display topology settings: {}", rc);
         }
-        commit(0)
+        if !failed.is_empty() {
+            bail!("Failed to set display modes: {}", failed.join(", "));
+        }
+        Ok(())
     }
 
     pub fn promote_headless_display() -> ResultType<Option<HeadlessDisplayTopology>> {
@@ -1483,7 +1505,9 @@ mod headless_topology {
             rc = apply_mode(&displays[index], dm, false);
             if rc != DISP_CHANGE_SUCCESSFUL {
                 if staged {
-                    restore_modes(&displays);
+                    if let Err(e) = restore_modes(&displays) {
+                        log::warn!("Failed to roll back display modes: {e}");
+                    }
                 }
                 bail!(
                     "Failed to move display {} beside headless display: {}",
@@ -1496,7 +1520,9 @@ mod headless_topology {
         rc = commit(CDS_RESET);
         if rc != DISP_CHANGE_SUCCESSFUL {
             if staged {
-                restore_modes(&displays);
+                if let Err(e) = restore_modes(&displays) {
+                    log::warn!("Failed to roll back display modes: {e}");
+                }
             }
             bail!("Failed to apply headless display topology: {}", rc);
         }
@@ -1513,7 +1539,9 @@ mod headless_topology {
             }
             if Instant::now() >= deadline {
                 if staged {
-                    restore_modes(&displays);
+                    if let Err(e) = restore_modes(&displays) {
+                        log::warn!("Failed to roll back display modes: {e}");
+                    }
                 }
                 bail!("Headless virtual display did not become primary in time");
             }
@@ -1526,8 +1554,15 @@ mod headless_topology {
         }
     }
 
-    pub fn restore_headless_display(topology: &HeadlessDisplayTopology) {
-        let active_names: Vec<[u16; 32]> = active_modes().into_iter().map(|d| d.name).collect();
+    pub fn restore_headless_display(topology: &HeadlessDisplayTopology) -> ResultType<()> {
+        let current = active_modes();
+        // Physical primary is already back (lid-open restore or user change): keep the live layout.
+        if current.iter().any(|d| !d.virtual_display && d.primary)
+            && !current.iter().any(|d| d.virtual_display && d.primary)
+        {
+            return Ok(());
+        }
+        let active_names: Vec<[u16; 32]> = current.into_iter().map(|d| d.name).collect();
         let mut physical = Vec::new();
         let mut virtuals = Vec::new();
         for display in &topology.displays {
@@ -1543,20 +1578,82 @@ mod headless_topology {
             }
         }
         if physical.is_empty() {
-            return;
+            bail!("No active physical display available to restore topology");
         }
         let mut displays = physical;
         displays.extend(virtuals);
-        let rc = restore_modes(&displays);
-        if rc != DISP_CHANGE_SUCCESSFUL {
-            log::warn!(
-                "Failed to apply restored physical display topology: {}",
-                rc
-            );
+        restore_modes(&displays)
+    }
+
+    // Return primary to a physical display on lid open without touching resolutions or
+    // physical-to-physical relative positions; virtual displays move beside the physical ones.
+    pub fn restore_physical_primary() -> ResultType<()> {
+        let displays = active_modes();
+        if displays.iter().any(|d| !d.virtual_display && d.primary) {
+            return Ok(());
         }
+        let position = |dm: &DEVMODEW| unsafe { dm.u1.s2().dmPosition };
+        let Some(target) = displays.iter().find(|d| !d.virtual_display) else {
+            bail!("No active physical display to restore as primary.");
+        };
+        let target_name = target.name;
+        let target_pos = position(&target.dm);
+        let (shift_x, shift_y) = (-target_pos.x, -target_pos.y);
+
+        let mut modes = Vec::new();
+        let mut phys_max_x = i32::MIN;
+        for d in displays.iter().filter(|d| !d.virtual_display) {
+            let mut restored = d.clone();
+            let pos = position(&restored.dm);
+            let x = pos.x + shift_x;
+            let y = pos.y + shift_y;
+            unsafe {
+                restored.dm.u1.s2_mut().dmPosition.x = x;
+                restored.dm.u1.s2_mut().dmPosition.y = y;
+            }
+            restored.dm.dmFields |= DM_POSITION;
+            restored.primary = restored.name == target_name;
+            phys_max_x = phys_max_x.max(x + restored.dm.dmPelsWidth as i32);
+            modes.push(restored);
+        }
+        let virtuals: Vec<&SavedDisplayMode> =
+            displays.iter().filter(|d| d.virtual_display).collect();
+        let v_min_x = virtuals
+            .iter()
+            .map(|d| position(&d.dm).x)
+            .min()
+            .unwrap_or(0);
+        for d in virtuals {
+            let mut restored = d.clone();
+            let pos = position(&restored.dm);
+            unsafe {
+                restored.dm.u1.s2_mut().dmPosition.x = phys_max_x + (pos.x - v_min_x);
+            }
+            restored.dm.dmFields |= DM_POSITION;
+            restored.primary = false;
+            modes.push(restored);
+        }
+        restore_modes(&modes)
     }
 }
 
 pub use headless_topology::{
-    promote_headless_display, restore_headless_display, HeadlessDisplayTopology,
+    promote_headless_display, restore_headless_display, restore_physical_primary,
+    HeadlessDisplayTopology,
 };
+
+#[cfg(test)]
+mod headless_throttle_tests {
+    use super::*;
+
+    #[test]
+    fn throttled_plug_in_error_is_distinguishable_from_driver_failure() {
+        let throttled = anyhow::anyhow!(PLUG_IN_THROTTLED_ERR);
+        assert!(is_plug_in_throttled(&throttled));
+        let wrapped = throttled.context("plug in headless");
+        assert!(is_plug_in_throttled(&wrapped));
+        assert!(!is_plug_in_throttled(&anyhow::anyhow!(
+            "Virtual display is still attached after plug-out request."
+        )));
+    }
+}

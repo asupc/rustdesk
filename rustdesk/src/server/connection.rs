@@ -2689,7 +2689,7 @@ impl Connection<'_> {
         if Config::get_option(keys::OPTION_ALLOW_SAME_ACCOUNT_PASSWORDLESS) != "Y" {
             return false;
         }
-        let access_token = config::LocalConfig::get_option("access_token");
+        let access_token = crate::ui_interface::get_account_access_token();
         let access_token = access_token.trim();
         if access_token.is_empty() {
             return false;
@@ -7474,7 +7474,28 @@ mod raii {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
                 #[cfg(windows)]
-                display_service::reset_virtual_displays_for_disconnect();
+                {
+                    // Resetting virtual displays joins threads and sleeps; keep it off Tokio workers.
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("vd-reset-on-disconnect".to_owned())
+                        .spawn(|| {
+                            if let Err(e) = std::panic::catch_unwind(
+                                display_service::reset_virtual_displays_for_disconnect,
+                            ) {
+                                log::warn!(
+                                    "Virtual display reset on disconnect panicked: {:?}",
+                                    e
+                                );
+                            }
+                        })
+                    {
+                        log::warn!(
+                            "Failed to spawn virtual display reset thread, running inline: {}",
+                            err
+                        );
+                        display_service::reset_virtual_displays_for_disconnect();
+                    }
+                }
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
                     wayland::try_close_portal_session();

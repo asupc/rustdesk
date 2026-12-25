@@ -56,6 +56,21 @@ Future<void> showUuServiceUpgradePrompt(BuildContext context) async {
   }
 }
 
+/// 登录弹窗路由：busy 时动态禁止点击遮罩与 Esc 关闭（Esc 的 DismissIntent 也检查 barrierDismissible）。
+class _UuAuthDialogRoute extends DialogRoute<void> {
+  _UuAuthDialogRoute({
+    required super.context,
+    required super.builder,
+    super.themes,
+    required this.isBusy,
+  }) : super(barrierDismissible: true);
+
+  final bool Function() isBusy;
+
+  @override
+  bool get barrierDismissible => !isBusy();
+}
+
 /// 弹窗：账号登录（仅支持服务端管理员创建的账号，不开放客户端注册）。
 Future<void> showUuAuthDialog(BuildContext context) async {
   final userCtrl = TextEditingController(
@@ -65,14 +80,18 @@ Future<void> showUuAuthDialog(BuildContext context) async {
   String? errorText;
   bool busy = false;
 
-  await showDialog<void>(
+  final navigator = Navigator.of(context);
+  late final _UuAuthDialogRoute route;
+  route = _UuAuthDialogRoute(
     context: context,
-    barrierDismissible: true,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
+    isBusy: () => busy,
     builder: (dialogContext) {
       return StatefulBuilder(
         builder: (ctx, setModalState) {
           final p = UuPalette.of(ctx);
           Future<void> submit() async {
+            if (busy) return;
             final u = userCtrl.text.trim();
             final p = passCtrl.text;
             if (u.length < 3) {
@@ -87,91 +106,100 @@ Future<void> showUuAuthDialog(BuildContext context) async {
               busy = true;
               errorText = null;
             });
+            route.changedInternalState();
             final err = await gFFI.accountSyncModel.login(u, p);
-            if (!ctx.mounted) return;
+            if (!ctx.mounted || !dialogContext.mounted) return;
             if (err != null) {
               setModalState(() {
                 busy = false;
                 errorText = err;
               });
+              route.changedInternalState();
               return;
             }
             Navigator.of(dialogContext).pop();
             showToast('登录成功，已自动同步设备列表');
           }
 
-          return UuDialogFrame(
-            title: '登录同步账号',
-            subtitle: '账号由服务端管理员统一创建；登录后多端自动同步设备列表，服务端不保存设备验证密码，未登录仍可正常使用中转服务。',
-            confirmLabel: '登录并同步',
-            busy: busy,
-            onCancel: () => Navigator.of(dialogContext).pop(),
-            onConfirm: submit,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '账号',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: p.secondary,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: userCtrl,
-                  style: TextStyle(color: p.ink),
-                  autofocus: true,
-                  decoration: uuDialogInputDecoration(context: ctx, hint: '输入服务端分配的用户名'),
-                  textInputAction: TextInputAction.next,
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  '账号密码',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: p.secondary,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: passCtrl,
-                  style: TextStyle(color: p.ink),
-                  obscureText: true,
-                  decoration: uuDialogInputDecoration(context: ctx, hint: '输入账号密码'),
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) {
-                    if (!busy) submit();
-                  },
-                ),
-                if (errorText != null) ...[
-                  const SizedBox(height: 10),
+          return PopScope(
+            canPop: !busy,
+            child: UuDialogFrame(
+              title: '登录同步账号',
+              subtitle: '账号由服务端管理员统一创建；登录后多端自动同步设备列表，服务端不保存设备验证密码，未登录仍可正常使用中转服务。',
+              confirmLabel: '登录并同步',
+              busy: busy,
+              onCancel: () {
+                if (!busy) Navigator.of(dialogContext).pop();
+              },
+              onConfirm: submit,
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
                   Text(
-                    errorText!,
+                    '账号',
                     style: TextStyle(
                       fontSize: 12,
-                      color: p.error,
+                      fontWeight: FontWeight.w600,
+                      color: p.secondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: userCtrl,
+                    style: TextStyle(color: p.ink),
+                    autofocus: true,
+                    decoration: uuDialogInputDecoration(context: ctx, hint: '输入服务端分配的用户名'),
+                    textInputAction: TextInputAction.next,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '账号密码',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: p.secondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: passCtrl,
+                    style: TextStyle(color: p.ink),
+                    obscureText: true,
+                    decoration: uuDialogInputDecoration(context: ctx, hint: '输入账号密码'),
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) {
+                      if (!busy) submit();
+                    },
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      errorText!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: p.error,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Text(
+                    '如需新账号，请联系管理员在服务端执行 rustdesk-utils account add 创建。',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: p.secondary,
                     ),
                   ),
                 ],
-                const SizedBox(height: 10),
-                Text(
-                  '如需新账号，请联系管理员在服务端执行 rustdesk-utils account add 创建。',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: p.secondary,
-                  ),
-                ),
-              ],
+              ),
             ),
           );
         },
       );
     },
   );
+  await navigator.push(route);
+  await route.completed;
 
   userCtrl.dispose();
   passCtrl.dispose();
@@ -205,7 +233,7 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
                 ? myId
                 : normalizeUuPeerId(await bind.mainGetMyId());
             if (!ctx.mounted) return;
-            if (effectiveMyId.isNotEmpty && cleanId == effectiveMyId) {
+            if (isUuSelfOrLoopbackTarget(idCtrl.text, effectiveMyId)) {
               setModalState(() => errorText = '不能远程连接本机');
               return;
             }
@@ -228,7 +256,7 @@ Future<void> showUuConnectNewDeviceDialog(BuildContext context) async {
             }
             if (!dialogContext.mounted) return;
             Navigator.of(dialogContext).pop();
-            gFFI.accountSyncModel.connectToDevice(context, cleanId);
+            gFFI.accountSyncModel.connectToDevice(context, idCtrl.text.trim());
           }
 
           return UuDialogFrame(
@@ -940,10 +968,14 @@ class _UuDesktopLeftRailState extends State<UuDesktopLeftRail> {
                             onChanged: (val) async {
                               final err =
                                   await sync.setAllowSameAccountPasswordless(val);
-                              showToast(err ??
-                                  (val
-                                      ? '已开启同账号免密远程登录本机'
-                                      : '已关闭同账号免密远程登录本机'));
+                              if (err != null) {
+                                showToast(err);
+                              } else if (sync.allowSameAccountPasswordless.value ==
+                                  val) {
+                                showToast(val
+                                    ? '已开启同账号免密远程登录本机'
+                                    : '已关闭同账号免密远程登录本机');
+                              }
                             },
                           ),
                         ),

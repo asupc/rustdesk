@@ -37,6 +37,7 @@ import 'mobile/pages/terminal_page.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
+import 'desktop/widgets/uu_design.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'models/model.dart';
 import 'models/platform_model.dart';
@@ -2586,6 +2587,19 @@ connect(BuildContext context, String id,
     bool? isSharedPassword,
     String loginMethod = ''}) async {
   if (id == '') return;
+  var myId = '';
+  try {
+    myId = normalizeUuPeerId(gFFI.serverModel.serverId.text);
+  } catch (_) {}
+  if (myId.isEmpty) {
+    try {
+      myId = normalizeUuPeerId(await bind.mainGetMyId());
+    } catch (_) {}
+  }
+  if (isUuSelfOrLoopbackTarget(id, myId)) {
+    showToast('不能远程连接本机');
+    return;
+  }
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {
@@ -3676,7 +3690,7 @@ Future<bool> setServerConfig(
   if (oldApiServer.isNotEmpty &&
       oldApiServer != newApiServer &&
       gFFI.userModel.isLogin) {
-    gFFI.userModel.logOut(apiServer: oldApiServer);
+    await gFFI.userModel.logOut(apiServer: oldApiServer);
   }
   return true;
 }

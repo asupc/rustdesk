@@ -183,6 +183,7 @@ void main() {
   setUp(() {
     binding.options.clear();
     binding.syncOptions.clear();
+    binding.syncOptions['api-server'] = 'https://example.com';
     binding.userDefaultOptions.clear();
     binding.requests.clear();
     binding.setLocalOptionCalls.clear();

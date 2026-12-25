@@ -21,7 +21,7 @@ use serde_derive::Serialize;
 use std::process::Child;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once, OnceLock, RwLock},
 };
 
 use crate::common::SOFTWARE_UPDATE_URL;
@@ -262,6 +262,90 @@ fn should_sync_account_token_to_service(
     key == "access_token" && !is_server && is_installed
 }
 
+struct AccountAccessTokenState {
+    token: String,
+    session_id: Option<u32>,
+}
+
+fn account_access_token_slot() -> &'static RwLock<AccountAccessTokenState> {
+    static SLOT: OnceLock<RwLock<AccountAccessTokenState>> = OnceLock::new();
+    SLOT.get_or_init(|| {
+        RwLock::new(AccountAccessTokenState {
+            token: String::new(),
+            session_id: None,
+        })
+    })
+}
+
+#[cfg(windows)]
+fn active_console_session_id() -> Option<u32> {
+    let sid = unsafe { winapi::um::winbase::WTSGetActiveConsoleSessionId() };
+    if sid == u32::MAX {
+        None
+    } else {
+        Some(sid)
+    }
+}
+
+#[cfg(not(windows))]
+fn active_console_session_id() -> Option<u32> {
+    None
+}
+
+fn token_matches_session(saved: Option<u32>, current: Option<u32>) -> bool {
+    match (saved, current) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+pub fn set_account_access_token(value: &str) {
+    let token = value.trim().to_owned();
+    let session_id = if token.is_empty() {
+        None
+    } else {
+        active_console_session_id()
+    };
+    let mut state = account_access_token_slot().write().unwrap();
+    state.token = token;
+    state.session_id = session_id;
+}
+
+pub fn get_account_access_token() -> String {
+    // GUI processes keep the per-user LocalConfig token; only the installed service uses memory.
+    if !crate::is_server() || !crate::platform::is_installed() {
+        return LocalConfig::get_option("access_token");
+    }
+    cleanup_server_disk_account_tokens();
+    let state = account_access_token_slot().read().unwrap();
+    if state.token.is_empty() {
+        return String::new();
+    }
+    // Never fall back to the SYSTEM-shared LocalConfig token in installed mode.
+    if !token_matches_session(state.session_id, active_console_session_id()) {
+        log::info!(
+            "Account access token session differs from active console session; rejecting ticket verify"
+        );
+        return String::new();
+    }
+    state.token.clone()
+}
+
+pub(crate) fn clear_disk_account_tokens() {
+    for key in ["access_token", "uu-account-token"] {
+        if !LocalConfig::get_option(key).is_empty() {
+            LocalConfig::set_option(key.to_owned(), String::new());
+        }
+    }
+}
+
+pub(crate) fn cleanup_server_disk_account_tokens() {
+    if crate::is_server() && crate::platform::is_installed() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(clear_disk_account_tokens);
+    }
+}
+
 #[inline]
 pub fn set_local_option(key: String, value: String) {
     #[cfg(windows)]
@@ -274,6 +358,15 @@ pub fn set_local_option(key: String, value: String) {
             log::error!("Failed to update start-on-boot: {err:#}");
             return;
         }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::is_server()
+        && crate::platform::is_installed()
+        && (key == "access_token" || key == "uu-account-token")
+    {
+        set_account_access_token(&value);
+        clear_disk_account_tokens();
+        return;
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let token_to_sync = if should_sync_account_token_to_service(
@@ -1827,6 +1920,17 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn account_token_session_binding() {
+        use super::token_matches_session;
+
+        assert!(token_matches_session(Some(1), Some(1)));
+        assert!(!token_matches_session(Some(1), Some(2)));
+        assert!(token_matches_session(None, Some(2)));
+        assert!(token_matches_session(Some(1), None));
+        assert!(token_matches_session(None, None));
     }
 
     #[test]

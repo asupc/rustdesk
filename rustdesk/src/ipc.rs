@@ -629,6 +629,7 @@ fn legacy_hot_measured() -> bool {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn start(postfix: &str) -> ResultType<()> {
+    crate::ui_interface::cleanup_server_disk_account_tokens();
     let incoming = new_listener(postfix).await?;
     start_with_listener(postfix, incoming).await;
     Ok(())
@@ -1094,8 +1095,13 @@ async fn handle(data: Data, stream: &mut Connection) {
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
                 } else if name == "account-access-token" {
-                    config::LocalConfig::set_option("access_token".to_owned(), value.clone());
-                    config::LocalConfig::set_option("uu-account-token".to_owned(), value);
+                    crate::ui_interface::set_account_access_token(&value);
+                    if crate::platform::is_installed() {
+                        crate::ui_interface::clear_disk_account_tokens();
+                    } else {
+                        config::LocalConfig::set_option("access_token".to_owned(), value.clone());
+                        config::LocalConfig::set_option("uu-account-token".to_owned(), value);
+                    }
                 } else {
                     return;
                 }

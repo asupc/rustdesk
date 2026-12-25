@@ -57,6 +57,7 @@ const SHMEM_NAME_MAX_LEN: usize = 64;
 const MAX_NACK: usize = 3;
 pub(crate) const PORTABLE_SERVICE_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DXGI_FAIL_TIME: usize = 5;
+const MAX_GDI_FAIL_TIME: usize = 10;
 const MAX_INITIAL_WOULDBLOCK_TIMES: u32 = 4;
 const INITIAL_WOULDBLOCK_GDI_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -474,7 +475,10 @@ pub mod server {
         let mut last_timeout_ms: i32 = 33;
         let mut spf = Duration::from_millis(last_timeout_ms as _);
         let mut first_frame_captured = false;
+        let mut ever_captured_frame = false;
         let mut dxgi_failed_times = 0;
+        let mut gdi_failed_times = 0;
+        let mut force_gdi = false;
         let mut capturer_created_at = std::time::Instant::now();
         let mut initial_wouldblock_times: u32 = 0;
         let mut display_width = 0;
@@ -490,6 +494,7 @@ pub mod server {
                 let current_display = (*para).current_display;
                 let timeout_ms = (*para).timeout_ms;
                 if c.is_none() {
+                    shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
                     // Bind to the input desktop before allocating desktop-bound resources.
                     crate::platform::try_change_desktop();
                     if crate::platform::windows::desktop_changed() {
@@ -516,10 +521,12 @@ pub mod server {
                                 first_frame_captured = false;
                                 capturer_created_at = std::time::Instant::now();
                                 initial_wouldblock_times = 0;
-                                if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
+                                gdi_failed_times = 0;
+                                if force_gdi || dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                                     dxgi_failed_times = 0;
                                     v.set_gdi();
                                 }
+                                force_gdi = v.is_gdi();
                                 utils::set_para(
                                     &shmem,
                                     CapturerPara {
@@ -587,7 +594,9 @@ pub mod server {
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
                             utils::increase_counter(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER));
                             first_frame_captured = true;
+                            ever_captured_frame = true;
                             dxgi_failed_times = 0;
+                            gdi_failed_times = 0;
                             initial_wouldblock_times = 0;
                         }
                         Frame::Texture(_) => {
@@ -598,35 +607,52 @@ pub mod server {
                         if crate::platform::windows::desktop_changed() {
                             c = None;
                             dxgi_failed_times = 0;
+                            shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
                             std::thread::sleep(spf);
                             continue;
                         }
                         if e.kind() != std::io::ErrorKind::WouldBlock {
+                            // Keep reporting WouldBlock during capture recovery so the peer does not rebuild the encoder.
+                            shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
                             // DXGI_ERROR_INVALID_CALL after each success on Microsoft GPU driver
                             let gdi = c.as_ref().is_some_and(|cap| cap.is_gdi());
-                            if !gdi {
+                            if gdi {
+                                gdi_failed_times += 1;
+                                if gdi_failed_times > MAX_GDI_FAIL_TIME {
+                                    hbb_common::throttled_log!(
+                                        Duration::from_secs(10), warn,
+                                        "Recreating portable GDI capturer: {}", e
+                                    );
+                                    force_gdi = true;
+                                    c = None;
+                                    gdi_failed_times = 0;
+                                    std::thread::sleep(Duration::from_millis(200));
+                                    continue;
+                                }
+                            } else {
                                 dxgi_failed_times += 1;
+                                if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
+                                    hbb_common::throttled_log!(
+                                        Duration::from_secs(10), warn,
+                                        "Recreating portable DXGI capturer: {}", e
+                                    );
+                                    c = None;
+                                    std::thread::sleep(Duration::from_millis(200));
+                                    continue;
+                                }
                             }
-                            if gdi || dxgi_failed_times > MAX_DXGI_FAIL_TIME {
-                                hbb_common::throttled_log!(
-                                    Duration::from_secs(10), warn,
-                                    "Recreating portable capturer (gdi={}): {}", gdi, e
-                                );
-                                c = None;
-                                shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(FALSE));
-                                std::thread::sleep(Duration::from_millis(200));
-                            }
+                            std::thread::sleep(spf);
                         } else {
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
-                            if !first_frame_captured {
+                            if !ever_captured_frame {
                                 if let Some(cap) = c.as_mut() {
                                     if !cap.is_gdi() {
                                         initial_wouldblock_times =
                                             initial_wouldblock_times.saturating_add(1);
                                         let elapsed = capturer_created_at.elapsed();
                                         if should_fallback_portable_dxgi_to_gdi_on_wouldblock(
-                                            first_frame_captured,
-                                            false,
+                                            ever_captured_frame,
+                                            cap.is_gdi(),
                                             initial_wouldblock_times,
                                             elapsed,
                                         ) {

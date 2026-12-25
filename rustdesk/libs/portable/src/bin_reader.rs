@@ -201,36 +201,52 @@ fn read_resource(name: &str) -> Option<&'static [u8]> {
 }
 
 impl BinaryData {
-    fn decompress(&self) -> Vec<u8> {
+    fn decompress(&self) -> std::io::Result<Vec<u8>> {
         let cursor = Cursor::new(self.raw);
         let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
         let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok();
-        buf
+        decoder.read_to_end(&mut buf)?;
+        Ok(buf)
     }
 
-    pub fn write_to_file(&self, prefix: &Path) {
+    pub fn write_to_file(&self, prefix: &Path) -> std::io::Result<()> {
         let p = prefix.join(&self.path);
         if let Some(parent) = p.parent() {
             if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)?;
             }
         }
-        if p.exists() {
+        let md5_record = String::from_utf8_lossy(self.md5_code);
+        if p.is_file() {
             // check md5
-            let f = fs::read(p.clone()).unwrap_or_default();
+            let f = fs::read(&p).unwrap_or_default();
             let digest = format!("{:x}", md5::compute(&f));
-            let md5_record = String::from_utf8_lossy(self.md5_code);
             if digest == md5_record {
                 // same, skip this file
                 println!("skip {}", &self.path);
-                return;
-            } else {
-                println!("writing {}", p.display());
-                println!("{} -> {}", md5_record, digest)
+                return Ok(());
             }
         }
-        let _ = fs::write(p, self.decompress());
+        println!("writing {}", p.display());
+        let buf = self.decompress()?;
+        let digest = format!("{:x}", md5::compute(&buf));
+        if digest != md5_record {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "md5 mismatch for {}: expected {}, got {}",
+                    self.path, md5_record, digest
+                ),
+            ));
+        }
+        fs::write(&p, &buf)?;
+        if fs::metadata(&p)?.len() != buf.len() as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("incomplete write for {}", self.path),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -351,5 +367,93 @@ mod tests {
             1
         );
         assert_eq!(entry(&files, "./librustdesk.dll").unwrap().raw, b"core");
+    }
+
+    fn make_entry(path: &str, content: &[u8]) -> BinaryData {
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut compressed, BUF_SIZE, 5, 22);
+            std::io::Write::write_all(&mut writer, content).unwrap();
+        }
+        let md5 = format!("{:x}", md5::compute(content)).into_bytes();
+        BinaryData {
+            md5_code: Box::leak(md5.into_boxed_slice()),
+            raw: Box::leak(compressed.into_boxed_slice()),
+            path: path.to_owned(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk-portable-bin-test-{}-{}-{}",
+            std::process::id(),
+            seq,
+            tag
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_to_file_writes_missing_and_mismatched_files() {
+        let dir = temp_dir("write");
+        let item = make_entry("./sub/hello.txt", b"hello world");
+        item.write_to_file(&dir).unwrap();
+        let target = dir.join("sub").join("hello.txt");
+        assert_eq!(fs::read(&target).unwrap(), b"hello world");
+
+        fs::write(&target, b"stale").unwrap();
+        item.write_to_file(&dir).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello world");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_to_file_propagates_io_errors() {
+        let dir = temp_dir("ioerr");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"file not dir").unwrap();
+        let nested = make_entry("./blocker/child.txt", b"data");
+        assert!(nested.write_to_file(&dir).is_err());
+
+        #[cfg(windows)]
+        {
+            let ro_path = dir.join("readonly.txt");
+            fs::write(&ro_path, b"old").unwrap();
+            let mut perm = fs::metadata(&ro_path).unwrap().permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(&ro_path, perm).unwrap();
+            let ro_item = make_entry("./readonly.txt", b"new content");
+            let res = ro_item.write_to_file(&dir);
+            let mut perm = fs::metadata(&ro_path).unwrap().permissions();
+            perm.set_readonly(false);
+            fs::set_permissions(&ro_path, perm).unwrap();
+            assert!(res.is_err());
+            assert_eq!(fs::read(&ro_path).unwrap(), b"old");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_to_file_rejects_corrupt_data_without_touching_existing_file() {
+        let dir = temp_dir("corrupt");
+        let target = dir.join("app.dll");
+        fs::write(&target, b"good old binary").unwrap();
+
+        let mut bad_md5 = make_entry("./app.dll", b"new binary");
+        bad_md5.md5_code = b"00000000000000000000000000000000";
+        assert!(bad_md5.write_to_file(&dir).is_err());
+
+        let bad_brotli = BinaryData {
+            md5_code: b"00000000000000000000000000000000",
+            raw: b"not a brotli stream",
+            path: "./app.dll".to_owned(),
+        };
+        assert!(bad_brotli.write_to_file(&dir).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"good old binary");
+        fs::remove_dir_all(&dir).ok();
     }
 }

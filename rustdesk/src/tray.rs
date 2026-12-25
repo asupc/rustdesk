@@ -67,9 +67,6 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let mut event_loop = EventLoopBuilder::new().build();
 
     let tray_menu = Menu::new();
-    let hide_stop_service = crate::ui_interface::get_builtin_option(
-        keys::OPTION_HIDE_STOP_SERVICE,
-    ) == "Y";
     #[cfg(windows)]
     let is_service_mode = crate::platform::is_self_service_running()
         && crate::platform::is_cur_exe_the_installed();
@@ -79,11 +76,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let is_service_mode = crate::platform::is_installed_daemon(false);
 
     let quit_i = if is_service_mode {
-        if !hide_stop_service {
-            Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
-        } else {
-            None
-        }
+        None
     } else {
         Some(MenuItem::new(translate("Quit".to_owned()), true, None))
     };
@@ -208,53 +201,18 @@ fn make_tray() -> hbb_common::ResultType<()> {
         if let Ok(event) = menu_channel.try_recv() {
             if let Some(quit_i) = &quit_i {
                 if event.id == quit_i.id() {
-                    /* failed in windows, seems no permission to check system process
-                    if !crate::check_process("--server", false) {
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    */
-                    // Remove the icon first: on success `uninstall_service()` ends
-                    // this process with `std::process::exit`, which skips the
-                    // destructor that would remove it, leaving a ghost icon behind.
                     #[cfg(windows)]
-                    let _ = _tray_icon
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map(|t| t.set_visible(false));
-                    if is_service_mode {
-                        if !crate::platform::uninstall_service(false, false) {
-                            *control_flow = ControlFlow::Exit;
-                        }
-                        // Still alive, so stopping the service failed or was cancelled
-                        // in the UAC prompt. Show the icon again.
-                        #[cfg(windows)]
+                    {
+                        // Hide first: ControlFlow::Exit ends the process without running
+                        // the tray icon destructor.
                         let _ = _tray_icon
                             .lock()
                             .unwrap()
                             .as_mut()
-                            .map(|t| t.set_visible(true));
-                    } else {
-                        #[cfg(windows)]
-                        if let Ok(exe) = std::env::current_exe() {
-                            if let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) {
-                                use std::os::windows::process::CommandExt;
-                                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                                let _ = std::process::Command::new("taskkill")
-                                    .creation_flags(CREATE_NO_WINDOW)
-                                    .args([
-                                        "/F",
-                                        "/IM",
-                                        exe_name,
-                                        "/FI",
-                                        &format!("PID ne {}", std::process::id()),
-                                    ])
-                                    .status();
-                            }
-                        }
-                        *control_flow = ControlFlow::Exit;
+                            .map(|t| t.set_visible(false));
+                        quit_portable_from_tray();
                     }
+                    *control_flow = ControlFlow::Exit;
                 } else if event.id == open_i.id() {
                     open_func();
                 }
@@ -311,16 +269,133 @@ fn make_tray() -> hbb_common::ResultType<()> {
     });
 }
 
-#[cfg(any(windows, test))]
-fn should_exit_portable_tray(
-    connected_once: bool,
-    consecutive_failures: u32,
-    is_service_mode: bool,
-) -> bool {
-    if is_service_mode {
-        return false;
+#[cfg(windows)]
+fn normalize_exe_path(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    stripped.to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn running_same_exe_pids() -> Vec<u32> {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let target = normalize_exe_path(&current_exe);
+    let mut sys = hbb_common::sysinfo::System::new();
+    sys.refresh_processes();
+    let my_pid = std::process::id();
+    let mut pids: Vec<u32> = sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            let pid = pid.as_u32();
+            if pid == my_pid {
+                return None;
+            }
+            let exe = process.exe();
+            let matches = if !exe.as_os_str().is_empty() {
+                normalize_exe_path(exe) == target
+            } else {
+                crate::platform::windows::get_process_executable_path(pid)
+                    .map(|path| normalize_exe_path(&path) == target)
+                    .unwrap_or(false)
+            };
+            if matches {
+                Some(pid)
+            } else {
+                None
+            }
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(windows)]
+fn taskkill_pid(pid: u32, force: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if force {
+        cmd.arg("/F");
     }
-    (connected_once && consecutive_failures >= 2) || consecutive_failures >= 10
+    cmd.arg("/PID").arg(pid.to_string());
+    match cmd.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => log::warn!(
+            "taskkill pid {} (force={}) exited with {}",
+            pid,
+            force,
+            status
+        ),
+        Err(err) => log::warn!("failed to run taskkill for pid {}: {}", pid, err),
+    }
+}
+
+#[cfg(windows)]
+fn send_close_to_main_ipc() -> bool {
+    std::thread::spawn(|| {
+        #[tokio::main(flavor = "current_thread")]
+        async fn run() -> bool {
+            hbb_common::timeout(2000, async {
+                let Ok(mut conn) = crate::ipc::connect(1000, "").await else {
+                    return false;
+                };
+                conn.send(&Data::Close).await.is_ok()
+            })
+            .await
+            .unwrap_or(false)
+        }
+        run()
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn quit_portable_from_tray() {
+    let close_sent = send_close_to_main_ipc();
+    log::info!(
+        "Tray quit requested, sent IPC close to main process: {}",
+        close_sent
+    );
+
+    // Main GUI exits via std::process::exit on Data::Close, running its atexit
+    // headless_shutdown_hook (restores physical topology, unplugs virtual display);
+    // --portable-service then exits on IPC disconnect. Give both time to finish.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if running_same_exe_pids().is_empty() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Never match by image name: restrict to processes running the exact same
+    // executable path as this tray instance, re-validated before /F so a reused
+    // PID cannot hit an unrelated process.
+    for pid in running_same_exe_pids() {
+        taskkill_pid(pid, false);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    for pid in running_same_exe_pids() {
+        taskkill_pid(pid, true);
+    }
+}
+
+#[cfg(any(windows, test))]
+const TRAY_IPC_FAILURE_LIMIT: u32 = 15;
+
+#[cfg(any(windows, test))]
+fn should_exit_portable_tray(consecutive_failures: u32, is_service_mode: bool) -> bool {
+    !is_service_mode && consecutive_failures >= TRAY_IPC_FAILURE_LIMIT
 }
 
 #[cfg(windows)]
@@ -331,11 +406,10 @@ async fn start_query_session_count(
     should_exit: Arc<AtomicBool>,
 ) {
     let mut last_count = 0;
-    let mut connected_once = false;
     let mut consecutive_failures: u32 = 0;
     loop {
         if let Ok(mut c) = crate::ipc::connect(1000, "").await {
-            connected_once = true;
+            consecutive_failures = 0;
             let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
             loop {
                 tokio::select! {
@@ -358,15 +432,16 @@ async fn start_query_session_count(
                     }
 
                     _ = timer.tick() => {
-                        c.send(&Data::ControlledSessionCount(0)).await.ok();
+                        if c.send(&Data::ControlledSessionCount(0)).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
-            consecutive_failures = 1;
         } else {
             consecutive_failures = consecutive_failures.saturating_add(1);
         }
-        if should_exit_portable_tray(connected_once, consecutive_failures, is_service_mode) {
+        if should_exit_portable_tray(consecutive_failures, is_service_mode) {
             should_exit.store(true, Ordering::Relaxed);
             return;
         }
@@ -395,15 +470,14 @@ fn load_icon_from_asset() -> Option<image::DynamicImage> {
 
 #[cfg(test)]
 mod uu_tray_tests {
-    use super::should_exit_portable_tray;
+    use super::{should_exit_portable_tray, TRAY_IPC_FAILURE_LIMIT};
 
     #[test]
-    fn portable_tray_exits_after_host_disconnects_but_service_tray_stays() {
-        assert!(!should_exit_portable_tray(true, 10, true));
-        assert!(!should_exit_portable_tray(false, 20, true));
-        assert!(!should_exit_portable_tray(true, 1, false));
-        assert!(should_exit_portable_tray(true, 2, false));
-        assert!(!should_exit_portable_tray(false, 2, false));
-        assert!(should_exit_portable_tray(false, 10, false));
+    fn portable_tray_tolerates_brief_ipc_drops_but_service_tray_stays() {
+        assert!(!should_exit_portable_tray(0, true));
+        assert!(!should_exit_portable_tray(100, true));
+        assert!(!should_exit_portable_tray(1, false));
+        assert!(!should_exit_portable_tray(TRAY_IPC_FAILURE_LIMIT - 1, false));
+        assert!(should_exit_portable_tray(TRAY_IPC_FAILURE_LIMIT, false));
     }
 }

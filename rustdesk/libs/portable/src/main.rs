@@ -66,14 +66,13 @@ fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     false
 }
 
-fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
+fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) -> std::io::Result<()> {
     let meta_file = dir.join(APP_METADATA_CONFIG);
     let mut content = format!("{}{}\n", META_LINE_PREFIX_TIMESTAMP, ts);
     for path in package_paths {
         content.push_str(&format!("{}{}\n", META_LINE_PREFIX_FILE, path));
     }
-    // Ignore is ok here
-    let _ = std::fs::write(meta_file, content);
+    std::fs::write(meta_file, content)
 }
 
 fn previous_package_files(dir: &Path) -> Vec<String> {
@@ -161,7 +160,7 @@ fn setup(
     clear: bool,
     _args: &Vec<String>,
     _ui: &mut bool,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, String> {
     let dir = if let Some(dir) = dir {
         dir
     } else {
@@ -169,31 +168,48 @@ fn setup(
         if let Some(dir) = dirs::data_local_dir() {
             dir.join(app_dir_name(&reader.exe))
         } else {
-            eprintln!("not found data local dir");
-            return None;
+            return Err("not found data local dir".to_owned());
         }
     };
 
+    // Serializes concurrent launches against the same extraction directory. Held
+    // until every file and meta.toml have been written below.
+    #[cfg(windows)]
+    let _extract_guard = win::ExtractionMutex::acquire(&dir, &reader.exe)?;
+
     let mut ts = 0;
-    if clear || !is_timestamp_matches(&dir, &mut ts) {
+    let need_overwrite = clear || !is_timestamp_matches(&dir, &mut ts);
+    if need_overwrite {
         #[cfg(windows)]
         if _args.is_empty() {
             *_ui = true;
             ui::setup();
         }
-        std::fs::remove_dir_all(&dir).ok();
+        #[cfg(windows)]
+        win::stop_running_target_processes(&dir.join(&reader.exe))?;
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "failed to remove old directory {}: {}",
+                    dir.display(),
+                    error
+                ));
+            }
+        }
     }
     let mut metadata_paths = reader.package_paths.clone();
     metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
     for file in reader.files.iter() {
-        file.write_to_file(&dir);
+        file.write_to_file(&dir)
+            .map_err(|error| format!("failed to write {}: {}", file.path, error))?;
     }
-    write_meta(&dir, ts, &metadata_paths);
+    write_meta(&dir, ts, &metadata_paths)
+        .map_err(|error| format!("failed to write meta.toml: {}", error))?;
     #[cfg(windows)]
     win::copy_runtime_broker(&dir);
     #[cfg(linux)]
     reader.configure_permission(&dir);
-    Some(dir.join(&reader.exe))
+    Ok(dir.join(&reader.exe))
 }
 
 fn use_null_stdio() -> bool {
@@ -300,30 +316,307 @@ fn main() -> Result<(), String> {
 
     let mut ui = false;
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
+    match setup(
         reader,
         None,
         click_setup || args.contains(&"--silent-install".to_owned()),
         &args,
         &mut ui,
     ) {
-        if click_setup {
-            args = vec!["--install".to_owned()];
-        } else if quick_support {
-            args = vec!["--quick_support".to_owned()];
+        Ok(exe) => {
+            if click_setup {
+                args = vec!["--install".to_owned()];
+            } else if quick_support {
+                args = vec!["--quick_support".to_owned()];
+            }
+            execute(exe, args, ui);
+            Ok(())
         }
-        execute(exe, args, ui);
+        Err(err) => {
+            eprintln!("setup failed: {}", err);
+            #[cfg(windows)]
+            win::show_error_box(&err);
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 #[cfg(windows)]
 mod win {
-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+    use std::{
+        ffi::c_void,
+        fs,
+        os::windows::process::CommandExt,
+        path::{Path, PathBuf},
+        process::Command,
+        time::{Duration, Instant},
+    };
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
     pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const WM_CLOSE: u32 = 0x0010;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lpMutexAttributes: *mut c_void,
+            bInitialOwner: i32,
+            lpName: *const u16,
+        ) -> Handle;
+        fn WaitForSingleObject(hHandle: Handle, dwMilliseconds: u32) -> u32;
+        fn ReleaseMutex(hMutex: Handle) -> i32;
+        fn CloseHandle(hObject: Handle) -> i32;
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> Handle;
+        fn Process32FirstW(hSnapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(hSnapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            hProcess: Handle,
+            dwFlags: u32,
+            lpExeName: *mut u16,
+            lpdwSize: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(hProcess: Handle, uExitCode: u32) -> i32;
+        fn GetExitCodeProcess(hProcess: Handle, lpExitCode: *mut u32) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lpEnumFunc: extern "system" fn(*mut c_void, isize) -> i32,
+            lParam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hWnd: *mut c_void, lpdwProcessId: *mut u32) -> u32;
+        fn PostMessageW(hWnd: *mut c_void, Msg: u32, wParam: usize, lParam: isize) -> i32;
+    }
+
+    struct HandleGuard(Handle);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    pub struct ExtractionMutex(Handle);
+
+    impl ExtractionMutex {
+        pub fn acquire(dir: &Path, exe: &str) -> Result<Self, String> {
+            Self::acquire_with_timeout(dir, exe, Duration::from_secs(60))
+        }
+
+        pub(super) fn acquire_with_timeout(
+            dir: &Path,
+            exe: &str,
+            timeout: Duration,
+        ) -> Result<Self, String> {
+            let key = format!("{}|{}", normalize_exe_path(dir), exe.to_lowercase());
+            let name = format!("Local\\rustdesk-portable-extract-{:x}", md5::compute(key.as_bytes()));
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(format!(
+                    "failed to create extraction mutex: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    unsafe { CloseHandle(handle) };
+                    return Err("timed out waiting for another instance to finish extracting".into());
+                }
+                let wait_ms = remaining.as_millis().min(60_000) as u32;
+                let rc = unsafe { WaitForSingleObject(handle, wait_ms) };
+                if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
+                    return Ok(Self(handle));
+                }
+                if rc != WAIT_TIMEOUT {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { CloseHandle(handle) };
+                    return Err(format!("failed to wait on extraction mutex: {}", err));
+                }
+            }
+        }
+    }
+
+    impl Drop for ExtractionMutex {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn normalize_exe_path(path: &Path) -> String {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = resolved.to_string_lossy().replace('/', "\\");
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        stripped.to_ascii_lowercase()
+    }
+
+    fn process_exe_path(pid: u32) -> Option<PathBuf> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let _guard = HandleGuard(process);
+            let mut exit_code = 0u32;
+            if GetExitCodeProcess(process, &mut exit_code) != 0 && exit_code != STILL_ACTIVE {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) == 0 || len == 0 {
+                return None;
+            }
+            buf.truncate(len as usize);
+            Some(PathBuf::from(String::from_utf16_lossy(&buf)))
+        }
+    }
+
+    fn running_target_pids(target_norm: &str) -> Vec<u32> {
+        let mut pids = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                return pids;
+            }
+            let _guard = HandleGuard(snapshot);
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut ok = Process32FirstW(snapshot, &mut entry);
+            while ok != 0 {
+                let pid = entry.th32_process_id;
+                if pid != 0 && pid != std::process::id() {
+                    if let Some(path) = process_exe_path(pid) {
+                        if normalize_exe_path(&path) == target_norm {
+                            pids.push(pid);
+                        }
+                    }
+                }
+                ok = Process32NextW(snapshot, &mut entry);
+            }
+        }
+        pids
+    }
+
+    extern "system" fn close_window_callback(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            let pids = &*(lparam as *const Vec<u32>);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 && pids.contains(&pid) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        1
+    }
+
+    fn post_close_to_windows(pids: &Vec<u32>) {
+        if pids.is_empty() {
+            return;
+        }
+        unsafe {
+            EnumWindows(close_window_callback, (pids as *const Vec<u32>) as isize);
+        }
+    }
+
+    fn wait_until_gone(target_norm: &str, timeout: Duration) -> Vec<u32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let pids = running_target_pids(target_norm);
+            if pids.is_empty() || Instant::now() >= deadline {
+                return pids;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // Stops only processes whose executable is `<dir>\<exe>` (main GUI, --tray,
+    // --portable-service of this portable copy), never other installs. Gives GUI
+    // windows and the portable service's IPC disconnect a chance to shut down
+    // cleanly before terminating exact PIDs that are still holding files open.
+    pub fn stop_running_target_processes(target_exe: &Path) -> Result<(), String> {
+        let target_norm = normalize_exe_path(target_exe);
+        let pids = running_target_pids(&target_norm);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        println!("stopping running portable processes: {:?}", pids);
+        post_close_to_windows(&pids);
+        let remaining = wait_until_gone(&target_norm, Duration::from_secs(4));
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        for pid in &remaining {
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, *pid);
+                if process.is_null() {
+                    println!("OpenProcess for terminate failed on pid {}: {}", pid, std::io::Error::last_os_error());
+                    continue;
+                }
+                let _guard = HandleGuard(process);
+                if TerminateProcess(process, 1) == 0 {
+                    println!("TerminateProcess failed on pid {}: {}", pid, std::io::Error::last_os_error());
+                }
+            }
+        }
+        let still_running = wait_until_gone(&target_norm, Duration::from_secs(10));
+        if !still_running.is_empty() {
+            return Err(format!(
+                "processes are still running {} (pids: {:?})",
+                target_exe.display(),
+                still_running
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn show_error_box(msg: &str) {
+        use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text: Vec<u16> = format!("Portable extraction failed:\n\n{}", msg)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title: Vec<u16> = "RustDesk"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
 
     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
         use windows::{
@@ -402,5 +695,27 @@ mod meta_tests {
         assert_eq!(resolve_within(base, "C:\\Windows\\System32\\x.dll"), None);
         assert_eq!(resolve_within(base, "."), None);
         assert_eq!(resolve_within(base, ""), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn extraction_mutex_serializes_same_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk-portable-mutex-test-{}",
+            std::process::id()
+        ));
+        let first = win::ExtractionMutex::acquire(&dir, "rustdesk.exe").unwrap();
+        let dir_clone = dir.clone();
+        let contended = std::thread::spawn(move || {
+            win::ExtractionMutex::acquire_with_timeout(
+                &dir_clone,
+                "rustdesk.exe",
+                std::time::Duration::from_millis(300),
+            )
+            .is_ok()
+        });
+        assert!(!contended.join().unwrap());
+        drop(first);
+        assert!(win::ExtractionMutex::acquire(&dir, "rustdesk.exe").is_ok());
     }
 }

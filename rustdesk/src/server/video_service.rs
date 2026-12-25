@@ -603,6 +603,17 @@ fn get_capturer(
     }
 }
 
+#[cfg(any(windows, test))]
+fn should_try_gdi_on_would_block(
+    first_dxgi_frame: bool,
+    is_gdi: bool,
+    is_headless: bool,
+    would_block_count: u32,
+) -> bool {
+    // A static desktop produces WouldBlock on every poll; only stalls before the first frame may fall back to GDI.
+    first_dxgi_frame && !is_gdi && !is_headless && would_block_count > 3
+}
+
 fn run(vs: VideoService) -> ResultType<()> {
     let mut _raii = Raii::new(vs.idx, vs.sp.name());
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
@@ -735,6 +746,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut first_dxgi_frame = true;
     #[cfg(windows)]
     let mut dxgi_would_block_count = 0u32;
+    #[cfg(windows)]
+    let mut last_gdi_fallback_attempt: Option<Instant> = None;
     #[cfg(windows)]
     const HEADLESS_SWITCH_COOLDOWN: Duration = Duration::from_secs(5);
     #[cfg(windows)]
@@ -923,16 +936,17 @@ fn run(vs: VideoService) -> ResultType<()> {
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
-                }
-                #[cfg(windows)]
-                {
-                    dxgi_would_block_count = 0;
-                    headless_would_block_count = 0;
+                    #[cfg(windows)]
                     if !c.is_gdi() && first_dxgi_frame {
                         #[cfg(feature = "vram")]
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
                         first_dxgi_frame = false;
                     }
+                }
+                #[cfg(windows)]
+                {
+                    dxgi_would_block_count = 0;
+                    headless_would_block_count = 0;
                 }
                 Ok(())
             }
@@ -962,16 +976,24 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                         }
                     }
-                    if !c.is_gdi() {
+                    if first_dxgi_frame && !c.is_gdi() && !c.is_headless {
                         dxgi_would_block_count = dxgi_would_block_count.saturating_add(1);
-                        if dxgi_would_block_count > 3 {
+                        let cooldown_ok = last_gdi_fallback_attempt
+                            .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+                        if cooldown_ok
+                            && should_try_gdi_on_would_block(
+                                first_dxgi_frame,
+                                c.is_gdi(),
+                                c.is_headless,
+                                dxgi_would_block_count,
+                            )
+                        {
                             dxgi_would_block_count = 0;
                             c.set_gdi();
                             if c.is_gdi() {
                                 log::info!("No image, fall back to gdi");
-                            } else if vs.source.is_monitor() {
-                                bail!("Failed to create GDI fallback after capture stalled");
                             } else {
+                                last_gdi_fallback_attempt = Some(Instant::now());
                                 hbb_common::throttled_log!(
                                     Duration::from_secs(10), warn,
                                     "No image, failed to create gdi capturer"
@@ -1667,9 +1689,19 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::{
-        frame_channel, notify_video_frame_fetched, refresh_allowed, Arc, HashSet, Mutex,
-        VideoFrameController, FRAME_FETCHED_NOTIFIERS,
+        frame_channel, notify_video_frame_fetched, refresh_allowed, should_try_gdi_on_would_block,
+        Arc, HashSet, Mutex, VideoFrameController, FRAME_FETCHED_NOTIFIERS,
     };
+
+    #[test]
+    fn would_block_switches_to_gdi_only_before_first_frame() {
+        assert!(!should_try_gdi_on_would_block(true, false, false, 3));
+        assert!(should_try_gdi_on_would_block(true, false, false, 4));
+        // A static screen after the first frame keeps DXGI + static_refresh.
+        assert!(!should_try_gdi_on_would_block(false, false, false, u32::MAX));
+        assert!(!should_try_gdi_on_would_block(true, false, true, 100));
+        assert!(!should_try_gdi_on_would_block(true, true, false, 100));
+    }
 
     #[test]
     fn frame_wait_collects_queued_confirmations_once() {

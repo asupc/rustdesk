@@ -1140,8 +1140,11 @@ fn plug_in_headless_owned() -> ResultType<()> {
 
 #[cfg(windows)]
 fn plug_in_headless_owned_with_retry() -> ResultType<()> {
+    const PLUG_IN_DEADLINE: Duration = Duration::from_secs(25);
+    const PLUG_IN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+    let started = std::time::Instant::now();
     let mut last_err = None;
-    for attempt in 0..20 {
+    loop {
         if Display::all()
             .map(|displays| displays.iter().any(is_headless_virtual_display))
             .unwrap_or(false)
@@ -1150,15 +1153,29 @@ fn plug_in_headless_owned_with_retry() -> ResultType<()> {
             mark_headless_owned();
             return Ok(());
         }
+        if started.elapsed() >= PLUG_IN_DEADLINE {
+            break;
+        }
         match plug_in_headless_owned() {
             Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                if virtual_display_manager::is_plug_in_throttled(&e) {
+                    // Throttled skips never reached the driver; keep waiting within the deadline.
+                    log::trace!("Headless plug-in throttled, waiting: {e}");
+                } else {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(5), warn,
+                        "Headless plug-in attempt failed, retrying: {e}"
+                    );
+                    last_err = Some(e);
+                }
+            }
         }
-        if attempt < 19 {
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        std::thread::sleep(PLUG_IN_RETRY_INTERVAL);
     }
-    Err(last_err.unwrap_or_else(|| hbb_common::anyhow::anyhow!("plug in headless failed")))
+    Err(last_err.unwrap_or_else(|| {
+        hbb_common::anyhow::anyhow!("plug in headless timed out after {:?}", PLUG_IN_DEADLINE)
+    }))
 }
 
 #[cfg(windows)]
@@ -1192,12 +1209,24 @@ fn promote_headless_display_locked() -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+fn headless_restore_retry_delay(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        3..=5 => Duration::from_secs(10),
+        _ => Duration::from_secs(30),
+    }
+}
+
 #[cfg(windows)]
 extern "C" fn headless_shutdown_hook() {
     if let Ok(_guard) = HEADLESS_LIFECYCLE_LOCK.try_lock() {
         if let Ok(mut topology) = HEADLESS_TOPOLOGY.try_lock() {
             if let Some(topology) = topology.take() {
-                virtual_display_manager::restore_headless_display(&topology);
+                if let Err(e) = virtual_display_manager::restore_headless_display(&topology) {
+                    log::warn!("Failed to restore display topology on shutdown: {e}");
+                }
             }
         }
         if HEADLESS_DISPLAY_ADDED.swap(false, Ordering::SeqCst) {
@@ -1208,18 +1237,46 @@ extern "C" fn headless_shutdown_hook() {
 }
 
 #[cfg(windows)]
-fn restore_headless_topology_locked() {
-    let topology = HEADLESS_TOPOLOGY.lock().unwrap().take();
-    if let Some(topology) = topology {
-        let result = std::thread::spawn(move || {
-            crate::platform::try_change_desktop();
-            virtual_display_manager::restore_headless_display(&topology);
-        })
-        .join();
-        match result {
-            Ok(()) => log::info!("Restored physical display topology after headless session"),
-            Err(_) => log::warn!("Headless display restore thread panicked"),
+fn restore_headless_topology_locked() -> bool {
+    let topology = HEADLESS_TOPOLOGY.lock().unwrap().clone();
+    let Some(topology) = topology else {
+        return true;
+    };
+    let result = std::thread::spawn(move || {
+        crate::platform::try_change_desktop();
+        virtual_display_manager::restore_headless_display(&topology)
+    })
+    .join();
+    match result {
+        Ok(Ok(())) => {
+            *HEADLESS_TOPOLOGY.lock().unwrap() = None;
+            log::info!("Restored physical display topology after headless session");
+            true
         }
+        Ok(Err(e)) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(30), warn,
+                "Failed to restore physical display topology, keeping snapshot to retry: {e}"
+            );
+            false
+        }
+        Err(_) => {
+            log::warn!("Headless display restore thread panicked");
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore_physical_primary_display() -> ResultType<()> {
+    let result = std::thread::spawn(|| {
+        crate::platform::try_change_desktop();
+        virtual_display_manager::restore_physical_primary()
+    })
+    .join();
+    match result {
+        Ok(r) => r,
+        Err(_) => bail!("Physical primary restore thread panicked"),
     }
 }
 
@@ -1230,11 +1287,50 @@ fn start_headless_cleanup_watcher() {
     }
     std::thread::spawn(|| {
         let mut failures = 0u32;
+        let mut restore_failures = 0u32;
+        let mut next_restore_retry = std::time::Instant::now();
         while HEADLESS_DISPLAY_ADDED.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            if headless_display_needed()
-                || crate::server::connection::active_remote_connection_count() > 0
-            {
+            if headless_display_needed() {
+                failures = 0;
+                restore_failures = 0;
+                next_restore_retry = std::time::Instant::now();
+                continue;
+            }
+            if std::time::Instant::now() < next_restore_retry {
+                continue;
+            }
+            if crate::server::connection::active_remote_connection_count() > 0 {
+                // The remote session keeps its virtual display, but the local user opening the
+                // lid must see the physical panel as primary again.
+                let need_primary_restore = HEADLESS_DISPLAY_ACTIVE.load(Ordering::SeqCst) && {
+                    let displays = Display::all().unwrap_or_default();
+                    headless_display_is_primary(&displays)
+                };
+                if need_primary_restore {
+                    let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+                    if !headless_display_needed() {
+                        match restore_physical_primary_display() {
+                            Ok(()) => {
+                                *HEADLESS_TOPOLOGY.lock().unwrap() = None;
+                                HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
+                                restore_failures = 0;
+                                log::info!(
+                                    "Restored physical primary display while keeping virtual display for remote session"
+                                );
+                            }
+                            Err(e) => {
+                                restore_failures = restore_failures.saturating_add(1);
+                                next_restore_retry = std::time::Instant::now()
+                                    + headless_restore_retry_delay(restore_failures);
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(30), warn,
+                                    "Failed to restore physical primary display on lid open: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
                 failures = 0;
                 continue;
             }
@@ -1248,7 +1344,13 @@ fn start_headless_cleanup_watcher() {
                 failures = 0;
                 continue;
             }
-            restore_headless_topology_locked();
+            if !restore_headless_topology_locked() {
+                restore_failures = restore_failures.saturating_add(1);
+                next_restore_retry = std::time::Instant::now()
+                    + headless_restore_retry_delay(restore_failures);
+                continue;
+            }
+            restore_failures = 0;
             let result = virtual_display_manager::plug_out_headless().and_then(|_| {
                 virtual_display_manager::reset_all()
             });
@@ -1294,7 +1396,12 @@ pub(super) fn reset_virtual_displays_for_disconnect() {
             return;
         }
     }
-    restore_headless_topology_locked();
+    if !restore_headless_topology_locked() && HEADLESS_TOPOLOGY.lock().unwrap().is_some() {
+        // Do not unplug the primary virtual screen before the physical topology is restored.
+        HEADLESS_DISPLAY_ADDED.store(true, Ordering::SeqCst);
+        start_headless_cleanup_watcher();
+        return;
+    }
     let owned = HEADLESS_DISPLAY_ADDED.load(Ordering::SeqCst);
     HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
     if let Err(e) = virtual_display_manager::reset_all() {
@@ -1388,7 +1495,14 @@ pub fn try_ensure_headless_display() -> bool {
             return false;
         }
         if let Err(e) = plug_in_headless_owned_locked() {
-            log::warn!("Failed to create headless virtual display: {e}");
+            if virtual_display_manager::is_plug_in_throttled(&e) {
+                log::trace!("Headless virtual display plug-in throttled: {e}");
+            } else {
+                hbb_common::throttled_log!(
+                    Duration::from_secs(10), warn,
+                    "Failed to create headless virtual display: {e}"
+                );
+            }
             return false;
         }
         let mut attached = false;
@@ -1473,22 +1587,30 @@ pub fn try_get_displays_for_remote_login() -> ResultType<(Vec<Display>, usize)> 
             // A virtual output left detached by an earlier service process can still be
             // enumerated but reject mode changes. Recreate it once for this login.
             log::warn!("Existing headless virtual display is unusable; recreating it");
-            {
+            let cleaned = {
                 let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
-                if let Err(e) = virtual_display_manager::reset_all() {
-                    log::warn!("Failed to remove unusable headless virtual display: {e}");
+                match virtual_display_manager::reset_all() {
+                    Ok(()) => {
+                        *HEADLESS_TOPOLOGY.lock().unwrap() = None;
+                        HEADLESS_DISPLAY_ADDED.store(false, Ordering::SeqCst);
+                        HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
+                        true
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to remove unusable headless virtual display: {e}");
+                        false
+                    }
                 }
-                *HEADLESS_TOPOLOGY.lock().unwrap() = None;
-                HEADLESS_DISPLAY_ADDED.store(false, Ordering::SeqCst);
-                HEADLESS_DISPLAY_ACTIVE.store(false, Ordering::SeqCst);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            displays = try_get_displays_(true, true)?;
-            if displays.iter().any(is_headless_virtual_display) {
-                let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
-                promote_headless_display_locked();
-                if let Ok(updated) = Display::all() {
-                    displays = updated;
+            };
+            if cleaned {
+                std::thread::sleep(Duration::from_millis(200));
+                displays = try_get_displays_(true, true)?;
+                if displays.iter().any(is_headless_virtual_display) {
+                    let _guard = HEADLESS_LIFECYCLE_LOCK.lock().unwrap();
+                    promote_headless_display_locked();
+                    if let Ok(updated) = Display::all() {
+                        displays = updated;
+                    }
                 }
             }
         }
@@ -1785,6 +1907,22 @@ mod wayland_layout_tests {
         l.observe(&rotated);
         l.reset_baseline(rotated.clone());
         assert!(!l.edge(&rotated, false, 0));
+    }
+}
+
+#[cfg(test)]
+mod headless_retry_tests {
+    use super::headless_restore_retry_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn topology_restore_backoff_progresses_and_stays_bounded() {
+        assert_eq!(headless_restore_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(headless_restore_retry_delay(2), Duration::from_secs(5));
+        assert_eq!(headless_restore_retry_delay(3), Duration::from_secs(10));
+        assert_eq!(headless_restore_retry_delay(5), Duration::from_secs(10));
+        assert_eq!(headless_restore_retry_delay(6), Duration::from_secs(30));
+        assert_eq!(headless_restore_retry_delay(u32::MAX), Duration::from_secs(30));
     }
 }
 

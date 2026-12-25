@@ -58,6 +58,7 @@ mod mobile_wheel;
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
 const OPTION_FOLLOW_CONTROLLER_RESOLUTION: &str = "follow-controller-resolution";
+const SAME_ACCOUNT_TICKET_SYNC_FETCH_TIMEOUT_MS: u64 = 1_500;
 
 pub(crate) fn resolve_follow_controller_resolution_enabled(
     peer_option: &str,
@@ -619,7 +620,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_audit_server(&self, typ: String) -> String {
-        if LocalConfig::get_option("access_token").is_empty() {
+        if crate::ui_interface::get_account_access_token().is_empty() {
             return "".to_owned();
         }
         crate::get_audit_server(
@@ -1595,10 +1596,6 @@ impl<T: InvokeUiSession> Session<T> {
 
     fn set_custom_resolution(&self, display: &SwitchDisplay) {
         if self.is_follow_controller_resolution_enabled() {
-            self.lc
-                .write()
-                .unwrap()
-                .set_custom_resolution(display.display, None);
             return;
         }
         if display.width == display.original_resolution.width
@@ -1974,7 +1971,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             let skips_saved_password = lc.skips_saved_password();
             let has_switch_uuid = lc.has_switch_uuid();
             let has_shared_password = lc.has_shared_password();
-            let has_access_token = !LocalConfig::get_option("access_token").trim().is_empty();
+            let has_access_token =
+                !crate::ui_interface::get_account_access_token().trim().is_empty();
             should_prefetch_same_account_ticket(
                 pass,
                 self.initial_ticket_used.load(Ordering::SeqCst),
@@ -1989,13 +1987,18 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         };
         if should_prefetch {
             let target_id = self.get_id();
-            let ticket_pass = crate::client::request_same_account_ticket(&target_id)
-                .await
-                .map(|ticket| {
-                    self.initial_ticket_used.store(true, Ordering::SeqCst);
-                    format!("{}{}", crate::client::SAME_ACCOUNT_TICKET_PREFIX, ticket)
-                })
-                .unwrap_or_default();
+            let ticket_pass = hbb_common::timeout(
+                SAME_ACCOUNT_TICKET_SYNC_FETCH_TIMEOUT_MS,
+                crate::client::request_same_account_ticket(&target_id),
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|ticket| {
+                self.initial_ticket_used.store(true, Ordering::SeqCst);
+                format!("{}{}", crate::client::SAME_ACCOUNT_TICKET_PREFIX, ticket)
+            })
+            .unwrap_or_default();
             return handle_hash(self.lc.clone(), &ticket_pass, hash, self, trust, peer).await;
         }
         handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
@@ -2077,7 +2080,12 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     *handler.sender.write().unwrap() = Some(sender.clone());
     let token = LocalConfig::get_option("access_token");
     // The standalone account API token is not a rendezvous/pro-server token.
-    let token = if token == LocalConfig::get_option("uu-account-token") {
+    let uu_token = if crate::is_server() && crate::platform::is_installed() {
+        crate::ui_interface::get_account_access_token()
+    } else {
+        LocalConfig::get_option("uu-account-token")
+    };
+    let token = if token == uu_token {
         String::new()
     } else {
         token

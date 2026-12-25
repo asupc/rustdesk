@@ -25,6 +25,8 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+// Extra budget to await a parallel ticket prefetch once Hash arrives; on timeout fall back to password login.
+const SAME_ACCOUNT_TICKET_HASH_WAIT_MS: u64 = 1_000;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -105,6 +107,7 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     prefetched_ticket: Option<tokio::task::JoinHandle<Option<String>>>,
+    ticket_password_fallback_done: bool,
 }
 
 impl<T: InvokeUiSession> Drop for Remote<T> {
@@ -168,6 +171,7 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             prefetched_ticket: None,
+            ticket_password_fallback_done: false,
         }
     }
 
@@ -211,7 +215,8 @@ impl<T: InvokeUiSession> Remote<T> {
             let skips_saved_password = lc.skips_saved_password();
             let has_switch_uuid = lc.has_switch_uuid();
             let has_shared_password = lc.has_shared_password();
-            let has_access_token = !LocalConfig::get_option("access_token").trim().is_empty();
+            let has_access_token =
+                !crate::ui_interface::get_account_access_token().trim().is_empty();
             crate::ui_session_interface::should_prefetch_same_account_ticket(
                 &self.handler.password,
                 self.handler.initial_ticket_used.load(Ordering::SeqCst),
@@ -1789,13 +1794,23 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
-                    let ok = if let Some(handle) = self.prefetched_ticket.take() {
-                        let resolved_pass = match handle.await {
-                            Ok(Some(ticket)) => {
+                    let ok = if let Some(mut handle) = self.prefetched_ticket.take() {
+                        let resolved_pass = match timeout(
+                            SAME_ACCOUNT_TICKET_HASH_WAIT_MS,
+                            &mut handle,
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(ticket))) => {
                                 self.handler.initial_ticket_used.store(true, Ordering::SeqCst);
                                 format!("{}{}", crate::client::SAME_ACCOUNT_TICKET_PREFIX, ticket)
                             }
-                            _ => String::new(),
+                            Ok(Ok(None)) | Ok(Err(_)) => String::new(),
+                            Err(_) => {
+                                handle.abort();
+                                log::warn!("Same-account ticket prefetch pending at hash, continuing without ticket");
+                                String::new()
+                            }
                         };
                         crate::client::handle_hash(
                             self.handler.lc.clone(),
@@ -1827,7 +1842,42 @@ impl<T: InvokeUiSession> Remote<T> {
                     .union
                 {
                     Some(login_response::Union::Error(err)) => {
-                        if !self.handler.handle_login_error(&err) {
+                        let (used_ticket, has_saved_password, hash) = {
+                            let lc = self.handler.lc.read().unwrap();
+                            (
+                                lc.last_login_used_ticket,
+                                !lc.config.password.is_empty(),
+                                lc.hash.clone(),
+                            )
+                        };
+                        if !self.ticket_password_fallback_done
+                            && used_ticket
+                            && err == client::LOGIN_MSG_PASSWORD_WRONG
+                            && has_saved_password
+                        {
+                            self.ticket_password_fallback_done = true;
+                            log::info!(
+                                "Same-account ticket login rejected, retrying once with saved password"
+                            );
+                            {
+                                let mut lc = self.handler.lc.write().unwrap();
+                                lc.password = Default::default();
+                                lc.shared_password = None;
+                                lc.last_login_used_ticket = false;
+                            }
+                            if !client::handle_hash(
+                                self.handler.lc.clone(),
+                                "",
+                                hash,
+                                &self.handler,
+                                &mut self.trusted_device,
+                                peer,
+                            )
+                            .await
+                            {
+                                return false;
+                            }
+                        } else if !self.handler.handle_login_error(&err) {
                             return false;
                         }
                     }

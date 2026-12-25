@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -11,6 +12,69 @@ import '../desktop/widgets/uu_design.dart';
 import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
+
+/// 契约 1：统一推导账号 API Base URL（纯函数）。
+/// 优先使用原始 api-server（补全 http:// scheme，保留显式 scheme 与端口）；
+/// 否则从 custom-rendezvous-server 解析 host，端口按 p-2（默认 21114）推导；
+/// 两者皆空时返回 ''，绝不回退到官方 admin.rustdesk.com。
+String resolveUuAccountApiBase(String apiServerOption, String customRendezvousOption) {
+  var api = apiServerOption.trim();
+  while (api.endsWith('/') && !api.endsWith('://')) {
+    api = api.substring(0, api.length - 1);
+  }
+  if (api.isNotEmpty) {
+    final lower = api.toLowerCase();
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      api = 'http://$api';
+    }
+    return api;
+  }
+
+  final cr = customRendezvousOption.trim();
+  if (cr.isEmpty) return '';
+  final crLower = cr.toLowerCase();
+  final scheme = crLower.startsWith('https://') ? 'https' : 'http';
+  var rest = cr;
+  if (crLower.startsWith('https://')) {
+    rest = cr.substring('https://'.length);
+  } else if (crLower.startsWith('http://')) {
+    rest = cr.substring('http://'.length);
+  }
+  final slash = rest.indexOf('/');
+  final authority = (slash >= 0 ? rest.substring(0, slash) : rest).trim();
+  if (authority.isEmpty) return '';
+
+  var host = '';
+  int? p;
+  bool isDigits(String s) => s.isNotEmpty && RegExp(r'^\d+$').hasMatch(s);
+
+  if (authority.startsWith('[')) {
+    final end = authority.indexOf(']');
+    if (end < 0) {
+      host = authority.substring(1);
+    } else {
+      host = authority.substring(1, end);
+      if (end + 1 < authority.length && authority[end + 1] == ':') {
+        final portPart = authority.substring(end + 2);
+        if (isDigits(portPart)) p = int.tryParse(portPart);
+      }
+    }
+  } else {
+    final firstColon = authority.indexOf(':');
+    if (firstColon >= 0 && firstColon == authority.lastIndexOf(':')) {
+      host = authority.substring(0, firstColon);
+      final portPart = authority.substring(firstColon + 1);
+      if (isDigits(portPart)) p = int.tryParse(portPart);
+    } else {
+      host = authority;
+    }
+  }
+
+  if (host.isEmpty) return '';
+  final port = (p != null && p > 2) ? p - 2 : 21114;
+  final hostOut = host.contains(':') ? '[$host]' : host;
+  return '$scheme://$hostOut:$port';
+}
 
 class SyncedDevice {
   final String id;
@@ -57,8 +121,6 @@ class SyncedDevice {
 /// 账号登录与设备同步状态管理（严格不上传或保存任何设备验证密码）。
 /// 未登录时不影响中转/直连远程功能正常使用。
 class AccountSyncModel {
-  static const int _defaultApiPort = 21114;
-
   final WeakReference<FFI> parent;
   final RxString username = ''.obs;
   final RxString displayName = ''.obs;
@@ -66,6 +128,10 @@ class AccountSyncModel {
   final RxString errorMessage = ''.obs;
   final RxBool allowSameAccountPasswordless = false.obs;
   final RxList<SyncedDevice> devices = <SyncedDevice>[].obs;
+
+  int _gen = 0;
+  int _passwordlessSeq = 0;
+  bool _clearedEmptyToken = false;
 
   bool get isLoggedIn => username.value.trim().isNotEmpty;
 
@@ -91,60 +157,56 @@ class AccountSyncModel {
   }
 
   Future<String> resolveApiBaseUrl() async {
-    var api = (await bind.mainGetApiServer()).trim();
-    if (api.isEmpty) {
-      api = (await bind.mainGetOption(key: 'api-server')).trim();
-    }
-    if (api.isEmpty) {
-      final idServer =
-          (await bind.mainGetOption(key: 'custom-rendezvous-server')).trim();
-      if (idServer.isNotEmpty) {
-        api = _deriveApiFromIdServer(idServer);
-      }
-    }
-    if (api.isEmpty) return '';
-    if (!api.startsWith('http://') && !api.startsWith('https://')) {
-      api = 'http://$api';
-    }
-    while (api.endsWith('/')) {
-      api = api.substring(0, api.length - 1);
-    }
-    return api;
+    // mainGetOption 对应 Rust get_option，直接返回未加工原始配置（不走 get_api_server 兜底）。
+    final apiOption = await bind.mainGetOption(key: 'api-server');
+    final rendezvousOption =
+        await bind.mainGetOption(key: 'custom-rendezvous-server');
+    return resolveUuAccountApiBase(apiOption, rendezvousOption);
   }
 
-  static String _deriveApiFromIdServer(String idServer) {
-    var addr = idServer.trim();
-    if (addr.isEmpty) return '';
-    if (addr.startsWith('http://') || addr.startsWith('https://')) {
-      final parsed = Uri.tryParse(addr);
-      if (parsed != null && parsed.host.isNotEmpty) {
-        return 'http://${parsed.host}:$_defaultApiPort';
-      }
-    }
-    if (!addr.startsWith('[') &&
-        addr.indexOf(':') != addr.lastIndexOf(':')) {
-      addr = '[$addr]';
-    }
-    final parsed = Uri.tryParse('tcp://$addr');
-    if (parsed == null || parsed.host.isEmpty) return '';
-    final host = parsed.host.contains(':') && !parsed.host.startsWith('[')
-        ? '[${parsed.host}]'
-        : parsed.host;
-    return 'http://$host:$_defaultApiPort';
+  bool _isSessionCurrent(int gen, String token) {
+    return gen == _gen &&
+        token.isNotEmpty &&
+        bind.mainGetLocalOption(key: 'access_token').trim() == token;
+  }
+
+  /// UserModel.reset() 联动入口：只清理本模型自身状态并递增代次，不再回调 UserModel，避免循环调用。
+  void onUserModelReset() {
+    _gen++;
+    _passwordlessSeq++;
+    username.value = '';
+    displayName.value = '';
+    errorMessage.value = '';
+    syncing.value = false;
+    if (devices.isNotEmpty) devices.clear();
   }
 
   Future<void> restoreSession() async {
+    final gen = _gen;
     final savedAllow = (await bind.mainGetOption(
             key: kOptionAllowSameAccountPasswordless))
         .trim();
+    if (gen != _gen) return;
     allowSameAccountPasswordless.value = savedAllow == 'Y';
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     if (token.isEmpty) {
       username.value = '';
       displayName.value = '';
-      devices.clear();
+      errorMessage.value = '';
+      if (devices.isNotEmpty) devices.clear();
+      // 本地 token 为空时向本地/服务侧写一次空 token 清理残留（含 IPC 推送），并清掉不一致的 uu-account-token。
+      if (!_clearedEmptyToken ||
+          bind.mainGetLocalOption(key: 'uu-account-token').trim().isNotEmpty) {
+        await bind.mainSetLocalOption(key: 'access_token', value: '');
+        await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
+        _clearedEmptyToken = true;
+      }
+      if (bind.mainGetLocalOption(key: 'user_info').trim().isNotEmpty) {
+        await bind.mainSetLocalOption(key: 'user_info', value: '');
+      }
       return;
     }
+    _clearedEmptyToken = false;
     final rawInfo = bind.mainGetLocalOption(key: 'user_info').trim();
     if (rawInfo.isNotEmpty) {
       try {
@@ -153,33 +215,66 @@ class AccountSyncModel {
         displayName.value = (info['display_name'] ?? username.value).toString();
       } catch (_) {}
     }
-    if (isLoggedIn) {
-      await bind.mainSetLocalOption(key: 'uu-account-token', value: token);
-      await bind.mainSetLocalOption(key: 'access_token', value: token);
+    // 非空 token 在每次 restoreSession 幂等回灌一次，经 IPC 推给仅内存保存 token 的服务进程。
+    await bind.mainSetLocalOption(key: 'access_token', value: token);
+    await bind.mainSetLocalOption(key: 'uu-account-token', value: token);
+    if (isLoggedIn &&
+        gen == _gen &&
+        bind.mainGetLocalOption(key: 'access_token').trim() == token) {
+      final ffi = parent.target;
+      if (ffi != null) {
+        ffi.userModel.userName.value = username.value;
+        ffi.userModel.displayName.value = displayName.value;
+      }
       await syncCurrentDevice();
     }
   }
 
   Future<String?> setAllowSameAccountPasswordless(bool enabled) async {
+    final seq = ++_passwordlessSeq;
+    if (!isLoggedIn) {
+      allowSameAccountPasswordless.value = enabled;
+      await bind.mainSetOption(
+        key: kOptionAllowSameAccountPasswordless,
+        value: enabled ? 'Y' : 'N',
+      );
+      return null;
+    }
+    final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    if (token.isEmpty) return '请先登录账号';
+    final gen = _gen;
+    final baseUrl = await resolveApiBaseUrl();
+    if (baseUrl.isEmpty) return '未配置自建服务地址';
+    if (seq != _passwordlessSeq || !_isSessionCurrent(gen, token)) return null;
+    final myId = normalizeUuPeerId(await bind.mainGetMyId());
+    // 先上传服务端，2xx 成功且未被后续切换/新会话覆盖后再提交本地 option 与 Rx。
+    final err = await syncPeer(
+      myId,
+      deviceName: _currentHostname(),
+      platform: _currentPlatformName(),
+      hostname: _currentHostname(),
+      allowSameAccountPasswordless: enabled,
+    );
+    if (seq != _passwordlessSeq) return null;
+    if (err != null) return err;
+    if (!_isSessionCurrent(gen, token)) return null;
     allowSameAccountPasswordless.value = enabled;
     await bind.mainSetOption(
       key: kOptionAllowSameAccountPasswordless,
       value: enabled ? 'Y' : 'N',
     );
-    if (isLoggedIn) {
-      return await syncCurrentDevice();
-    }
     return null;
   }
 
   Future<String?> requestSameAccountTicket(String targetPeerId) async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    final gen = _gen;
     final cleanTarget = normalizeUuPeerId(targetPeerId);
-    if (token.isEmpty || cleanTarget.isEmpty) return null;
+    if (token.isEmpty || !isValidUuPeerId(cleanTarget)) return null;
     final myId = normalizeUuPeerId(await bind.mainGetMyId());
     if (myId.isNotEmpty && cleanTarget == myId) return null;
     final baseUrl = await resolveApiBaseUrl();
-    if (baseUrl.isEmpty) return null;
+    if (baseUrl.isEmpty || !_isSessionCurrent(gen, token)) return null;
     try {
       final resp = await http
           .post(
@@ -195,9 +290,12 @@ class AccountSyncModel {
           )
           .timeout(const Duration(seconds: 4));
       if (resp.statusCode == 401) {
-        await _clearLocalSession();
+        if (_isSessionCurrent(gen, token)) {
+          await _clearLocalSession();
+        }
         return null;
       }
+      if (!_isSessionCurrent(gen, token)) return null;
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         final body = _decodeJsonMap(resp);
         final ticket = (body['ticket'] ?? '').toString().trim();
@@ -212,12 +310,17 @@ class AccountSyncModel {
   Future<void> connectToDevice(BuildContext context, String peerId) async {
     final cleanId = normalizeUuPeerId(peerId);
     if (cleanId.isEmpty) return;
-    final myId = normalizeUuPeerId(await bind.mainGetMyId());
-    if (myId.isNotEmpty && cleanId == myId) {
+    var myId = normalizeUuPeerId(gFFI.serverModel.serverId.text);
+    if (myId.isEmpty) {
+      try {
+        myId = normalizeUuPeerId(await bind.mainGetMyId());
+      } catch (_) {}
+    }
+    if (isUuSelfOrLoopbackTarget(peerId, myId)) {
       showToast('不能远程连接本机');
       return;
     }
-    await connect(context, cleanId);
+    await connect(context, peerId.trim());
   }
 
   Future<String?> login(String user, String password) async {
@@ -226,9 +329,11 @@ class AccountSyncModel {
 
   Future<String?> _authenticate(
       String path, String user, String password) async {
+    final gen = ++_gen;
     final baseUrl = await resolveApiBaseUrl();
+    if (gen != _gen) return '登录已取消';
     if (baseUrl.isEmpty) {
-      return '请先在「自建服务设置」中配置 ID 服务器或 API 服务器地址';
+      return '请先配置 ID/中继服务器后再登录账号';
     }
     try {
       final myId = normalizeUuPeerId(await bind.mainGetMyId());
@@ -247,11 +352,14 @@ class AccountSyncModel {
         'allow_same_account_passwordless': allowSameAccountPasswordless.value,
       };
       // 严禁在账号登录/注册请求中携带本机验证密码
-      final resp = await http.post(
-        Uri.parse('$baseUrl$path'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      );
+      final resp = await http
+          .post(
+            Uri.parse('$baseUrl$path'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 15));
+      if (gen != _gen) return '登录已超时或已被新的操作取消';
       final body = _decodeJsonMap(resp);
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         return (body['error'] ?? '请求失败 (HTTP ${resp.statusCode})').toString();
@@ -267,14 +375,21 @@ class AccountSyncModel {
       await bind.mainSetLocalOption(key: 'access_token', value: token);
       await bind.mainSetLocalOption(
           key: 'user_info', value: jsonEncode(userObj));
+      if (gen != _gen) return '登录已取消';
       username.value = (userObj['name'] ?? user.trim()).toString();
       displayName.value =
           (userObj['display_name'] ?? username.value).toString();
-      gFFI.userModel.userName.value = username.value;
-      gFFI.userModel.displayName.value = displayName.value;
+      _clearedEmptyToken = false;
+      final ffi = parent.target;
+      if (ffi != null) {
+        ffi.userModel.userName.value = username.value;
+        ffi.userModel.displayName.value = displayName.value;
+      }
       errorMessage.value = '';
       await refreshDevices();
-      return null;
+      return gen == _gen ? null : '登录已取消';
+    } on TimeoutException {
+      return '登录请求超时，请检查服务器地址与网络后重试';
     } catch (e) {
       debugPrint('AccountSyncModel auth failed: $e');
       return '无法连接账号同步服务，请检查服务器地址与端口 (21114)';
@@ -284,25 +399,33 @@ class AccountSyncModel {
   Future<String?> changePassword(String oldPassword, String newPassword) async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
     if (token.isEmpty) return '请先登录账号';
+    final gen = _gen;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置账号服务地址';
+    if (!_isSessionCurrent(gen, token)) return '登录状态已变更，请重新操作';
     try {
-      final resp = await http.post(
-        Uri.parse('$baseUrl/api/account/password'),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({
-          'old_password': oldPassword,
-          'new_password': newPassword,
-        }),
-      );
-      final body = _decodeJsonMap(resp);
+      final resp = await http
+          .post(
+            Uri.parse('$baseUrl/api/account/password'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({
+              'old_password': oldPassword,
+              'new_password': newPassword,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
       if (resp.statusCode == 401) {
-        await _clearLocalSession();
-        return '登录已过期，请重新登录';
+        if (_isSessionCurrent(gen, token)) {
+          await _clearLocalSession();
+          return '登录已过期，请重新登录';
+        }
+        return '登录状态已变更，请重新操作';
       }
+      if (!_isSessionCurrent(gen, token)) return '当前会话已变更，请重新登录';
+      final body = _decodeJsonMap(resp);
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         return (body['error'] ?? '请求失败 (HTTP ${resp.statusCode})').toString();
       }
@@ -315,39 +438,57 @@ class AccountSyncModel {
 
   Future<void> logout() async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    var myId = '';
+    try {
+      myId = normalizeUuPeerId(await bind.mainGetMyId());
+    } catch (_) {}
     final baseUrl = await resolveApiBaseUrl();
+    // 先递增代次并清理本地会话，防止慢登出响应覆盖期间完成的新登录。
+    await _clearLocalSession();
     if (baseUrl.isNotEmpty && token.isNotEmpty) {
       try {
-        await http.post(
-          Uri.parse('$baseUrl/api/logout'),
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer $token',
-          },
-          body: '{}',
-        );
+        await http
+            .post(
+              Uri.parse('$baseUrl/api/logout'),
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer $token',
+              },
+              body: myId.isNotEmpty ? jsonEncode({'peer_id': myId}) : '{}',
+            )
+            .timeout(const Duration(seconds: 5));
       } catch (_) {}
     }
-    await _clearLocalSession();
   }
 
   Future<void> _clearLocalSession() async {
-    await bind.mainSetLocalOption(key: 'access_token', value: '');
-    await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
-    await bind.mainSetLocalOption(key: 'user_info', value: '');
+    final gen = ++_gen;
+    _passwordlessSeq++;
     username.value = '';
     displayName.value = '';
     devices.clear();
     errorMessage.value = '';
-    gFFI.userModel.userName.value = '';
-    gFFI.userModel.displayName.value = '';
+    syncing.value = false;
+    await bind.mainSetLocalOption(key: 'access_token', value: '');
+    await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
+    await bind.mainSetLocalOption(key: 'user_info', value: '');
+    _clearedEmptyToken = true;
+    if (gen != _gen) return;
+    final ffi = parent.target;
+    if (ffi != null) {
+      ffi.userModel.userName.value = '';
+      ffi.userModel.displayName.value = '';
+      ffi.userModel.avatar.value = '';
+    }
   }
 
   Future<String?> refreshDevices() async {
     final token = bind.mainGetLocalOption(key: 'access_token').trim();
-    if (token.isEmpty) return null;
+    if (token.isEmpty) return '请先登录账号';
+    final gen = _gen;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置自建服务地址';
+    if (!_isSessionCurrent(gen, token)) return null;
     syncing.value = true;
     try {
       final resp = await http.get(
@@ -358,9 +499,13 @@ class AccountSyncModel {
         },
       );
       if (resp.statusCode == 401) {
-        await _clearLocalSession();
-        return '登录状态已过期，请重新登录';
+        if (_isSessionCurrent(gen, token)) {
+          await _clearLocalSession();
+          return '登录状态已过期，请重新登录';
+        }
+        return null;
       }
+      if (!_isSessionCurrent(gen, token)) return null;
       final body = _decodeJsonMap(resp);
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         final msg = (body['error'] ?? '同步失败 (HTTP ${resp.statusCode})').toString();
@@ -371,11 +516,12 @@ class AccountSyncModel {
       errorMessage.value = '';
       return null;
     } catch (e) {
+      if (!_isSessionCurrent(gen, token)) return null;
       debugPrint('AccountSyncModel refreshDevices failed: $e');
       errorMessage.value = '同步设备列表失败';
       return '同步设备列表失败';
     } finally {
-      syncing.value = false;
+      if (gen == _gen) syncing.value = false;
     }
   }
 
@@ -400,11 +546,15 @@ class AccountSyncModel {
     String hostname = '',
     bool? allowSameAccountPasswordless,
   }) async {
-    final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final cleanId = normalizeUuPeerId(peerId);
-    if (token.isEmpty || cleanId.isEmpty) return null;
+    if (!isValidUuPeerId(cleanId)) return '无效的设备 ID';
+    final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    if (token.isEmpty) return '请先登录账号';
+    final gen = _gen;
+    final pwSeq = _passwordlessSeq;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置自建服务地址';
+    if (!_isSessionCurrent(gen, token)) return null;
     syncing.value = true;
     try {
       // 严禁上传任何设备验证密码
@@ -424,12 +574,18 @@ class AccountSyncModel {
         }),
       );
       if (resp.statusCode == 401) {
-        await _clearLocalSession();
-        return '登录状态已过期，请重新登录';
+        if (_isSessionCurrent(gen, token)) {
+          await _clearLocalSession();
+          return '登录状态已过期，请重新登录';
+        }
+        return null;
       }
+      if (!_isSessionCurrent(gen, token)) return null;
       final body = _decodeJsonMap(resp);
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        _applyDevicesFromBody(body);
+        if (allowSameAccountPasswordless == null || pwSeq == _passwordlessSeq) {
+          _applyDevicesFromBody(body);
+        }
         errorMessage.value = '';
         return null;
       }
@@ -438,20 +594,24 @@ class AccountSyncModel {
       errorMessage.value = msg;
       return msg;
     } catch (e) {
+      if (!_isSessionCurrent(gen, token)) return null;
       debugPrint('AccountSyncModel syncPeer failed: $e');
       errorMessage.value = '同步设备信息失败';
       return '同步设备信息失败';
     } finally {
-      syncing.value = false;
+      if (gen == _gen) syncing.value = false;
     }
   }
 
   Future<String?> renameDevice(String peerId, String newName) async {
-    final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final cleanId = normalizeUuPeerId(peerId);
-    if (token.isEmpty || cleanId.isEmpty) return null;
+    if (!isValidUuPeerId(cleanId)) return '无效的设备 ID';
+    final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    if (token.isEmpty) return '请先登录账号';
+    final gen = _gen;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置自建服务地址';
+    if (!_isSessionCurrent(gen, token)) return null;
     try {
       final encoded = Uri.encodeComponent(cleanId);
       final resp = await http.put(
@@ -463,26 +623,34 @@ class AccountSyncModel {
         body: jsonEncode({'device_name': newName.trim()}),
       );
       if (resp.statusCode == 401) {
-        await _clearLocalSession();
-        return '登录状态已过期';
+        if (_isSessionCurrent(gen, token)) {
+          await _clearLocalSession();
+          return '登录状态已过期';
+        }
+        return null;
       }
+      if (!_isSessionCurrent(gen, token)) return null;
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         final body = _decodeJsonMap(resp);
         return (body['error'] ?? '重命名失败').toString();
       }
       await refreshDevices();
-      return null;
+      return _isSessionCurrent(gen, token) ? null : '登录状态已变更';
     } catch (_) {
+      if (!_isSessionCurrent(gen, token)) return null;
       return '重命名同步失败';
     }
   }
 
   Future<String?> deleteDevice(String peerId) async {
-    final token = bind.mainGetLocalOption(key: 'access_token').trim();
     final cleanId = normalizeUuPeerId(peerId);
-    if (token.isEmpty || cleanId.isEmpty) return null;
+    if (!isValidUuPeerId(cleanId)) return '无效的设备 ID';
+    final token = bind.mainGetLocalOption(key: 'access_token').trim();
+    if (token.isEmpty) return '请先登录账号';
+    final gen = _gen;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置自建服务地址';
+    if (!_isSessionCurrent(gen, token)) return null;
     try {
       final encoded = Uri.encodeComponent(cleanId);
       final resp = await http.delete(
@@ -493,9 +661,13 @@ class AccountSyncModel {
         },
       );
       if (resp.statusCode == 401) {
-        await _clearLocalSession();
-        return '登录状态已过期';
+        if (_isSessionCurrent(gen, token)) {
+          await _clearLocalSession();
+          return '登录状态已过期';
+        }
+        return null;
       }
+      if (!_isSessionCurrent(gen, token)) return null;
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         final body = _decodeJsonMap(resp);
         return (body['error'] ?? '移除设备失败').toString();
@@ -503,6 +675,7 @@ class AccountSyncModel {
       devices.removeWhere((d) => d.id == cleanId);
       return null;
     } catch (_) {
+      if (!_isSessionCurrent(gen, token)) return null;
       return '移除设备失败';
     }
   }

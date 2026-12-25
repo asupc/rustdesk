@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::c_void,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ops::Deref,
     str::FromStr,
     sync::{
@@ -123,55 +123,165 @@ pub(crate) fn is_same_account_ticket(password: &str) -> bool {
     password.starts_with(SAME_ACCOUNT_TICKET_PREFIX)
 }
 
+fn strip_relay_suffix(id: &str) -> &str {
+    let lower = id.to_ascii_lowercase();
+    if lower.ends_with("/r") || lower.ends_with("\\r") {
+        &id[..id.len() - 2]
+    } else {
+        id
+    }
+}
+
 pub(crate) fn strip_peer_server_suffix(raw: &str) -> String {
     let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    match clean.split_once('@') {
-        Some((id, _)) => id.to_owned(),
-        None => clean,
+    let id = match clean.split_once('@') {
+        Some((id, _)) => id,
+        None => clean.as_str(),
+    };
+    strip_relay_suffix(id).trim().to_owned()
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        _ => ip,
+    }
+}
+
+pub(crate) fn is_self_connect_target(target: &str, my_id: &str, local_ips: &[IpAddr]) -> bool {
+    let target_id = strip_peer_server_suffix(target);
+    let my_id = strip_peer_server_suffix(my_id);
+    if !target_id.is_empty() && target_id == my_id {
+        return true;
+    }
+    let trimmed = strip_relay_suffix(target.trim()).trim();
+    let host = Client::extract_host_from_addr(trimmed);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = normalize_ip(ip);
+        return ip.is_loopback() || local_ips.iter().any(|l| normalize_ip(*l) == ip);
+    }
+    false
+}
+
+fn local_ip_addrs() -> Vec<IpAddr> {
+    #[cfg(target_os = "ios")]
+    return Vec::new();
+    #[cfg(not(target_os = "ios"))]
+    {
+        let mut ips = Vec::new();
+        for iface in default_net::get_interfaces() {
+            for v4 in &iface.ipv4 {
+                ips.push(IpAddr::V4(v4.addr));
+            }
+            for v6 in &iface.ipv6 {
+                ips.push(IpAddr::V6(v6.addr));
+            }
+        }
+        ips
+    }
+}
+
+pub(crate) fn is_cgnat_ipv4(v4: &std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
+pub(crate) fn build_relay_candidates(
+    reported_relay: &str,
+    configured_relay: &str,
+    rendezvous_server: &str,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_candidate = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let endpoint = check_port(trimmed, RELAY_PORT);
+        if !candidates.iter().any(|c| check_port(c, RELAY_PORT) == endpoint) {
+            candidates.push(trimmed.to_owned());
+        }
+    };
+    push_candidate(reported_relay);
+    push_candidate(configured_relay);
+    let rendezvous = rendezvous_server.trim();
+    if !rendezvous.is_empty() {
+        let derived = crate::increase_port(rendezvous, 1);
+        push_candidate(&derived);
+    }
+    candidates
+}
+
+fn parse_numeric_port(s: &str) -> Option<u32> {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
+        s.parse::<u32>().ok()
+    } else {
+        None
     }
 }
 
 pub(crate) fn resolve_account_api_base_from(api_server: &str, custom_rendezvous: &str) -> String {
-    let api_server = api_server.trim();
-    let custom_rendezvous = custom_rendezvous.trim();
-    if api_server.is_empty() && custom_rendezvous.is_empty() {
+    let api = api_server.trim().trim_end_matches('/');
+    if !api.is_empty() {
+        if api.starts_with("http://") || api.starts_with("https://") {
+            return api.to_owned();
+        }
+        return format!("http://{}", api);
+    }
+    let cr = custom_rendezvous.trim();
+    if cr.is_empty() {
         return String::new();
     }
-    let mut api_base = if !api_server.is_empty() {
-        crate::get_api_server(api_server.to_owned(), custom_rendezvous.to_owned())
+    let scheme = if cr.starts_with("https://") {
+        "https"
     } else {
-        String::new()
+        "http"
     };
-    if api_base.trim().is_empty() && !custom_rendezvous.is_empty() {
-        let authority = custom_rendezvous
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let formatted_host = if let Some(rest) = authority.strip_prefix('[') {
-            rest.split(']')
-                .next()
-                .map(|h| format!("[{}]", h.trim()))
-                .unwrap_or_default()
-        } else if authority.matches(':').count() > 1 {
-            format!("[{}]", authority)
+    let authority = cr
+        .strip_prefix("http://")
+        .or_else(|| cr.strip_prefix("https://"))
+        .unwrap_or(cr)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return String::new();
+    }
+    let (host, port): (&str, Option<u32>) = if authority.starts_with('[') {
+        if let Some(close) = authority.find(']') {
+            let host = authority[1..close].trim();
+            let port = authority[close + 1..]
+                .strip_prefix(':')
+                .and_then(parse_numeric_port);
+            (host, port)
         } else {
-            authority.split(':').next().unwrap_or("").trim().to_owned()
-        };
-        if !formatted_host.is_empty() {
-            api_base = format!("http://{}:21114", formatted_host);
+            (authority[1..].trim(), None)
         }
-    }
-    let trimmed = api_base.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        String::new()
-    } else if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        format!("http://{}", trimmed)
+    } else if authority.matches(':').count() == 1 {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.trim(), parse_numeric_port(p)),
+            None => (authority, None),
+        }
     } else {
-        trimmed.to_owned()
+        (authority, None)
+    };
+    if host.is_empty() {
+        return String::new();
     }
+    let port_out = match port {
+        Some(p) if p > 2 => p - 2,
+        _ => 21114,
+    };
+    let host_out = if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.to_owned()
+    };
+    format!("{}://{}:{}", scheme, host_out, port_out)
 }
 
 pub(crate) fn resolve_account_api_base() -> String {
@@ -208,7 +318,7 @@ fn same_account_ticket_http_client() -> Option<&'static reqwest::Client> {
 }
 
 pub(crate) async fn request_same_account_ticket(target_peer_id: &str) -> Option<String> {
-    let access_token = LocalConfig::get_option("access_token");
+    let access_token = crate::ui_interface::get_account_access_token();
     let access_token = access_token.trim();
     if access_token.is_empty() {
         return None;
@@ -548,6 +658,14 @@ impl Client {
         ),
         (i32, String),
     )> {
+        let local_ips = local_ip_addrs();
+        let my_id = Config::get_id();
+        if is_self_connect_target(peer, &my_id, &local_ips)
+            || is_self_connect_target(&interface.get_id(), &my_id, &local_ips)
+        {
+            log::warn!("Refused self-connection target: {}", peer);
+            bail!("Cannot connect to itself");
+        }
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
@@ -1221,6 +1339,7 @@ impl Client {
                             rr.relay_server
                         );
                         start = Instant::now();
+                        let configured_relay = Config::get_option("relay-server");
                         let mut connect_futures = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
@@ -1290,22 +1409,12 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let dial_relay_server = Self::resolve_effective_relay_server(
-                            &rr.relay_server,
-                            &Config::get_option("relay-server"),
-                            &rendezvous_server,
-                        );
-                        if dial_relay_server != rr.relay_server.trim() {
-                            log::info!(
-                                "Overriding non-global peer relay server {} with {}",
-                                rr.relay_server,
-                                dial_relay_server
-                            );
-                        }
-                        let fut = Self::create_relay(
+                        let fut = Self::create_relay_with_fallback(
                             &peer,
-                            rr.uuid,
-                            dial_relay_server,
+                            &rr.uuid,
+                            &rr.relay_server,
+                            &configured_relay,
+                            &rendezvous_server,
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
@@ -2024,19 +2133,18 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        let dial_relay_server = Self::resolve_effective_relay_server(
+        let configured_relay = Config::get_option("relay-server");
+        Self::create_relay_with_fallback(
+            peer,
+            &uuid,
             &relay_server,
-            &Config::get_option("relay-server"),
+            &configured_relay,
             rendezvous_server,
-        );
-        if dial_relay_server != relay_server.trim() {
-            log::info!(
-                "Overriding non-global request_relay server {} with {}",
-                relay_server,
-                dial_relay_server
-            );
-        }
-        Self::create_relay(peer, uuid, dial_relay_server, key, conn_type, ipv4).await
+            key,
+            conn_type,
+            ipv4,
+        )
+        .await
     }
 
     fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
@@ -2047,6 +2155,7 @@ impl Client {
                     || v4.is_link_local()
                     || v4.is_unspecified()
                     || v4.is_broadcast()
+                    || is_cgnat_ipv4(&v4)
             }
             std::net::IpAddr::V6(v6) => {
                 let segs = v6.segments();
@@ -2098,24 +2207,104 @@ impl Client {
             .unwrap_or(false)
     }
 
-    pub(crate) fn resolve_effective_relay_server(
+    async fn create_relay_with_fallback(
+        peer: &str,
+        uuid: &str,
         reported_relay: &str,
         configured_relay: &str,
         rendezvous_server: &str,
-    ) -> String {
-        let reported = reported_relay.trim();
-        if !reported.is_empty() && !Self::is_non_global_ip_host(reported) {
-            return reported.to_owned();
+        key: &str,
+        conn_type: ConnType,
+        ipv4: bool,
+    ) -> ResultType<Stream> {
+        const CANDIDATE_TIMEOUT_MS: u64 = 6_000;
+        const DNS_TIMEOUT_MS: u64 = 2_000;
+        let candidates = build_relay_candidates(
+            reported_relay,
+            configured_relay,
+            rendezvous_server,
+        );
+        if candidates.is_empty() {
+            bail!("No relay server available");
         }
-        let configured = configured_relay.trim();
-        if !configured.is_empty() && !Self::is_non_global_ip_host(configured) {
-            return configured.to_owned();
+        let mut last_err: Option<hbb_common::anyhow::Error> = None;
+        for candidate in candidates {
+            log::info!(
+                "Trying relay candidate {} (non_global={})",
+                candidate,
+                Self::is_non_global_ip_host(&candidate)
+            );
+            let dial = check_port(&candidate, RELAY_PORT);
+            // With SOCKS the proxy resolves names; a local lookup could fail on reachable names.
+            if Config::get_socks().is_none() {
+                let host = Self::extract_host_from_addr(&dial);
+                if !host.is_empty() {
+                    let port = dial
+                        .rsplit_once(':')
+                        .and_then(|(_, p)| p.parse::<u16>().ok())
+                        .unwrap_or(RELAY_PORT as u16);
+                    match timeout(
+                        DNS_TIMEOUT_MS,
+                        tokio::net::lookup_host((host, port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(addrs)) => {
+                            if addrs.into_iter().next().is_none() {
+                                log::warn!(
+                                    "Relay candidate {} resolved to no addresses, trying next",
+                                    candidate
+                                );
+                                continue;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            log::warn!(
+                                "Failed to resolve relay candidate {} ({}), trying next",
+                                candidate,
+                                e
+                            );
+                            continue;
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "DNS lookup timed out for relay candidate {}, trying next",
+                                candidate
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+            match timeout(
+                CANDIDATE_TIMEOUT_MS,
+                Self::create_relay(
+                    peer,
+                    uuid.to_owned(),
+                    candidate.clone(),
+                    key,
+                    conn_type,
+                    ipv4,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Err(e)) => {
+                    log::warn!("Relay candidate {} failed: {}", candidate, e);
+                    last_err = Some(e);
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Relay candidate {} timed out after {}ms, trying next",
+                        candidate,
+                        CANDIDATE_TIMEOUT_MS
+                    );
+                    last_err = Some(anyhow!("Relay candidate {} timed out", candidate));
+                }
+            }
         }
-        let rendezvous = rendezvous_server.trim();
-        if !rendezvous.is_empty() && !Self::is_non_global_ip_host(rendezvous) {
-            return crate::increase_port(rendezvous, 1);
-        }
-        reported.to_owned()
+        Err(last_err.unwrap_or_else(|| anyhow!("All relay candidates failed")))
     }
 
     /// Create a relay connection to the server.
@@ -3148,6 +3337,7 @@ pub struct LoginConfigHandler {
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
+    pub(crate) last_login_used_ticket: bool,
     shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
     pub record_state: bool,
@@ -3168,7 +3358,7 @@ impl LoginConfigHandler {
     }
 
     pub(crate) fn has_session_password(&self) -> bool {
-        !self.password.is_empty()
+        !self.password.is_empty() || !self.config.password.is_empty()
     }
 
     pub(crate) fn has_switch_uuid(&self) -> bool {
@@ -3242,6 +3432,7 @@ impl LoginConfigHandler {
         self.id = id;
         self.conn_type = conn_type;
         self.login_method = Default::default();
+        self.last_login_used_ticket = false;
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
@@ -5125,7 +5316,7 @@ pub async fn handle_hash(
 
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
-    let access_token = LocalConfig::get_option("access_token");
+    let access_token = crate::ui_interface::get_account_access_token();
     let ab = config::Ab::load();
     if !access_token.is_empty() && access_token == ab.access_token {
         let id = lc.read().unwrap().id.clone();
@@ -5165,6 +5356,9 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    lc.write()
+        .unwrap()
+        .last_login_used_ticket = password.starts_with(SAME_ACCOUNT_TICKET_PREFIX.as_bytes());
     let msg_out = lc
         .read()
         .unwrap()
@@ -6333,46 +6527,129 @@ mod uu_client_tests {
             resolve_account_api_base_from("", "[2001:db8::1]:21116"),
             "http://[2001:db8::1]:21114"
         );
+        assert_eq!(
+            resolve_account_api_base_from("https://api.example.com:21114", "ignored:21116"),
+            "https://api.example.com:21114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("api.example.com:22114/", ""),
+            "http://api.example.com:22114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "nas.example.com:22116"),
+            "http://nas.example.com:22114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "https://nas.example.com:22116"),
+            "https://nas.example.com:22114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "nas.example.com"),
+            "http://nas.example.com:21114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "nas.example.com:abc"),
+            "http://nas.example.com:21114"
+        );
+        assert_eq!(
+            resolve_account_api_base_from("", "nas.example.com:2"),
+            "http://nas.example.com:21114"
+        );
+        assert_eq!(resolve_account_api_base_from("", ":22116"), "");
+        assert_eq!(resolve_account_api_base_from("", "https://"), "");
     }
 
     #[test]
-    fn resolve_effective_relay_server_rewrites_private_ip_only_for_external_clients() {
+    fn has_session_password_covers_saved_peer_password() {
+        let mut lc = LoginConfigHandler::default();
+        assert!(!lc.has_session_password());
+        lc.config.password = vec![1, 2, 3];
+        assert!(lc.has_session_password());
+        lc.config.password.clear();
+        lc.password = vec![4];
+        assert!(lc.has_session_password());
+    }
+
+    #[test]
+    fn relay_candidates_order_dedup_and_cgnat() {
         assert_eq!(
-            Client::resolve_effective_relay_server(
-                "192.168.1.71",
-                "rustdesk.678120.cn",
-                "rustdesk.678120.cn:21116"
+            build_relay_candidates(
+                "192.168.1.71:21117",
+                "relay.example.com",
+                "relay.example.com:21116"
             ),
-            "rustdesk.678120.cn"
+            vec!["192.168.1.71:21117", "relay.example.com"]
         );
         assert_eq!(
-            Client::resolve_effective_relay_server("192.168.1.71:21117", "", "rustdesk.678120.cn:21116"),
-            "rustdesk.678120.cn:21117"
+            build_relay_candidates("192.168.1.71:21117", "", "public.example.com:21116"),
+            vec!["192.168.1.71:21117", "public.example.com:21117"]
         );
         assert_eq!(
-            Client::resolve_effective_relay_server(
-                "rustdesk.678120.cn",
-                "rustdesk.678120.cn",
-                "rustdesk.678120.cn:21116"
-            ),
-            "rustdesk.678120.cn"
+            build_relay_candidates("nas.lan:21117", "nas.lan:21117", "nas.lan:21116"),
+            vec!["nas.lan:21117"]
         );
         assert_eq!(
-            Client::resolve_effective_relay_server("192.168.1.71", "192.168.1.71", "192.168.1.71:21116"),
-            "192.168.1.71"
+            build_relay_candidates(" 100.64.1.2:21117 ", "", "public.example.com:21116"),
+            vec!["100.64.1.2:21117", "public.example.com:21117"]
         );
         assert_eq!(
-            Client::resolve_effective_relay_server("192.168.1.71", "", "192.168.1.71:21116"),
-            "192.168.1.71"
+            build_relay_candidates("", "", "public.example.com:21116"),
+            vec!["public.example.com:21117"]
         );
-        assert_eq!(
-            Client::resolve_effective_relay_server(
-                "[fd00::1]:21117",
-                "rustdesk.678120.cn",
-                "rustdesk.678120.cn:21116"
-            ),
-            "rustdesk.678120.cn"
-        );
+        assert!(build_relay_candidates("", "", "").is_empty());
+
+        assert!(is_cgnat_ipv4(&"100.64.0.1".parse().unwrap()));
+        assert!(is_cgnat_ipv4(&"100.127.255.255".parse().unwrap()));
+        assert!(!is_cgnat_ipv4(&"100.63.255.255".parse().unwrap()));
+        assert!(!is_cgnat_ipv4(&"100.128.0.0".parse().unwrap()));
+        assert!(Client::is_non_global_ip("100.64.10.1".parse().unwrap()));
+        assert!(Client::is_non_global_ip_host("100.100.1.1:21117"));
+        assert!(!Client::is_non_global_ip_host("100.128.1.1:21117"));
+    }
+
+    #[test]
+    fn self_connect_target_matches_suffixes_and_local_ips() {
+        let local_ips: Vec<IpAddr> = vec!["192.168.1.50".parse().unwrap(), "2001:db8::50".parse().unwrap()];
+        let my_id = "123456789";
+        for target in [
+            "123456789",
+            " 123456789@myserver ",
+            "123456789/r",
+            "123456789\\r",
+            "123456789/R",
+            "123456789\\R",
+            "123456789/r@myserver",
+            "123456789@myserver/r",
+            "127.0.0.1",
+            "127.1.2.3:21118",
+            "::1",
+            "[::1]:21118",
+            "localhost",
+            "LOCALHOST:21118",
+            "192.168.1.50",
+            "2001:db8::50",
+        ] {
+            assert!(
+                is_self_connect_target(target, my_id, &local_ips),
+                "expected self-connect target: {}",
+                target
+            );
+        }
+        for target in [
+            "987654321",
+            "1234567890",
+            "192.168.1.51",
+            "2001:db8::51",
+            "8.8.8.8",
+            "nas.example.com",
+            "nas.example.com:21117",
+        ] {
+            assert!(
+                !is_self_connect_target(target, my_id, &local_ips),
+                "expected non-self target: {}",
+                target
+            );
+        }
     }
 
     #[test]

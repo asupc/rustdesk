@@ -56,6 +56,9 @@ class UserModel {
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
     if (token == '') {
+      if (bind.mainGetLocalOption(key: 'uu-account-token').isNotEmpty) {
+        await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
+      }
       await updateOtherModels();
       return;
     }
@@ -83,7 +86,9 @@ class UserModel {
       refreshingUser = false;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
+        if (bind.mainGetLocalOption(key: 'access_token') == token) {
+          reset(resetOther: status == 401);
+        }
         return;
       }
       final data = json.decode(decode_http_response(response));
@@ -97,7 +102,9 @@ class UserModel {
       }
 
       final user = UserPayload.fromJson(data);
-      _parseAndUpdateUser(user);
+      if (bind.mainGetLocalOption(key: 'access_token') == token) {
+        _parseAndUpdateUser(user);
+      }
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
@@ -137,14 +144,16 @@ class UserModel {
 
   Future<void> reset({bool resetOther = false}) async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
+    await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
+    userName.value = '';
+    displayName.value = '';
+    avatar.value = '';
+    parent.target?.accountSyncModel.onUserModelReset();
     if (resetOther) {
       await gFFI.abModel.reset();
       await gFFI.groupModel.reset();
     }
-    userName.value = '';
-    displayName.value = '';
-    avatar.value = '';
   }
 
   _parseAndUpdateUser(UserPayload user) {
@@ -168,6 +177,7 @@ class UserModel {
   }
 
   Future<void> logOut({String? apiServer}) async {
+    final reqToken = bind.mainGetLocalOption(key: 'access_token');
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     try {
       final url = apiServer ?? await bind.mainGetApiServer();
@@ -184,7 +194,9 @@ class UserModel {
     } catch (e) {
       debugPrint("request /api/logout failed: err=$e");
     } finally {
-      await reset(resetOther: true);
+      if (bind.mainGetLocalOption(key: 'access_token') == reqToken) {
+        await reset(resetOther: true);
+      }
       gFFI.dialogManager.dismissByTag(tag);
     }
   }
