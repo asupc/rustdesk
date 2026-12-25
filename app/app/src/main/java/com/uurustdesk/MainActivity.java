@@ -104,13 +104,17 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private int serverCheckVersion;
     private final ExecutorService peerChecks = Executors.newSingleThreadExecutor();
     private final ExecutorService accountTasks = Executors.newSingleThreadExecutor();
-    private String accountToken = "";
+    private final ExecutorService ticketTasks = Executors.newCachedThreadPool();
+    private volatile String accountToken = "";
     private String accountUsername = "";
     private static final String SAME_ACCOUNT_TICKET_PREFIX = "__uu_same_account__:";
     private final List<String> syncedOrder = new ArrayList<>();
     private final Map<String, String> syncedNames = new HashMap<>();
     private final Set<String> passwordlessPeerIds = new LinkedHashSet<>();
     private boolean triedSameAccountTicket;
+    private boolean ticketWaiting;
+    private int ticketAttemptGen;
+    private boolean accountDevicesLoaded;
     private boolean accountSyncing;
     private final Handler peerStatusHandler = new Handler(Looper.getMainLooper());
     private final Runnable peerStatusRefresh = this::checkPeerStatuses;
@@ -124,7 +128,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private RemoteGamepad gamepad;
     private KeyMappingOverlay keyMapping;
     private KeyMappingPages keyMappingPages;
-    private KeyMappingPlan.Store keyMappingStore;
+    private volatile KeyMappingPlan.Store keyMappingStore;
     private KeyMappingGamepad virtualGamepad;
     private boolean keyMappingEnabled;
     private boolean remoteCursorState;
@@ -304,6 +308,8 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     @Override public void connect(String id) {
         if (connection != null || id.trim().isEmpty()) return;
         triedSameAccountTicket = false;
+        ticketWaiting = false;
+        ticketAttemptGen++;
         if (server == null) {
             showServerSettings();
             return;
@@ -526,6 +532,8 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             case "reconnecting_after_restart", "reconnecting_after_abort", "reconnecting_after_resume",
                     "reconnecting_after_disconnect" -> {
                 triedSameAccountTicket = false;
+                ticketWaiting = false;
+                ticketAttemptGen++;
                 cancelWindowsLogin();
                 windowsLoginAttempted = false;
                 lastWindowsLoginAt = 0;
@@ -552,6 +560,8 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             }
             case "peer_info" -> {
                 authenticated = true;
+                ticketWaiting = false;
+                ticketAttemptGen++;
                 tabletTouchSupported = event.optBoolean("tablet_touch_supported");
                 remoteCursorState = event.optBoolean("cursor_state_supported");
                 virtualGamepadSupported = event.optBoolean("virtual_gamepad_supported");
@@ -794,24 +804,57 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     private void handlePasswordRequired(boolean rejected) {
-        String targetId = HomeView.normalizePeerId(peerId == null ? "" : peerId);
+        if (connection == null || remote == null || authenticated) return;
+        String targetId = AccountSyncClient.normalizeAccountPeerId(peerId);
+        // 已确认目标不在账号设备列表或未开启免密（或不是合法账号设备 ID）时，直接走密码流程，不发取票请求
+        if (!AccountSyncClient.isValidAccountPeerId(targetId) || (accountDevicesLoaded
+                && (!isSyncedAccountPeer(targetId) || !passwordlessPeerIds.contains(targetId)))) {
+            triedSameAccountTicket = true;
+            promptSecret(rejected ? "密码错误，请重新输入" : "输入远程设备密码", false);
+            return;
+        }
+        if (ticketWaiting) return;
         if (isAccountLoggedIn() && !triedSameAccountTicket) {
             String baseUrl = resolveApiBaseUrl();
             String token = accountToken;
-            if (baseUrl != null && !token.isEmpty()) {
+            if (baseUrl != null && !baseUrl.isEmpty() && !token.isEmpty()) {
                 triedSameAccountTicket = true;
+                ticketWaiting = true;
+                int gen = ++ticketAttemptGen;
                 NativeSession owner = connection;
-                if (remote != null) remote.setStatus("正在使用同账号免密认证");
-                accountTasks.submit(() -> {
+                String requesterId = localPeerId();
+                remote.setStatus("正在使用同账号免密认证");
+                AlertDialog waitingDialog = new AlertDialog.Builder(this)
+                        .setTitle("同账号免密认证")
+                        .setMessage("正在使用同账号免密认证，可跳过直接输入设备密码。")
+                        .setPositiveButton("输入密码", (d, w) -> skipTicketToPassword(gen, owner))
+                        .setNegativeButton("断开", (d, w) -> disconnect())
+                        .create();
+                waitingDialog.setOnCancelListener(d -> skipTicketToPassword(gen, owner));
+                showSessionDialog(waitingDialog);
+                ticketTasks.submit(() -> {
                     AccountSyncClient.TicketResult res = AccountSyncClient.requestSameAccountTicket(
-                            baseUrl, token, targetId, "");
+                            baseUrl, token, targetId, requesterId, 4_000, 6_000);
                     runOnUiThread(() -> {
-                        if (isFinishing() || isDestroyed() || connection == null || connection != owner) return;
-                        String currentTarget = HomeView.normalizePeerId(peerId == null ? "" : peerId);
+                        if (isFinishing() || isDestroyed() || connection == null || connection != owner
+                                || gen != ticketAttemptGen || authenticated) return;
+                        ticketWaiting = false;
+                        String currentTarget = AccountSyncClient.normalizeAccountPeerId(peerId);
                         if (!targetId.equals(currentTarget)) return;
+                        if (res.unauthorized()) {
+                            if (token.equals(accountToken)) {
+                                clearLocalAccountState();
+                                toast("登录已过期，请重新登录");
+                            }
+                            promptSecret("输入远程设备密码", false);
+                            return;
+                        }
                         if (res.ok() && !res.ticket().isEmpty()) {
-                            connection.authenticate(0, "", "", SAME_ACCOUNT_TICKET_PREFIX + res.ticket());
+                            dismissDialog();
+                            remote.setStatus("正在认证");
+                            owner.authenticate(0, "", "", SAME_ACCOUNT_TICKET_PREFIX + res.ticket());
                         } else {
+                            dismissDialog();
                             if (passwordlessPeerIds.contains(targetId)) toast(res.error());
                             promptSecret("输入远程设备密码", false);
                         }
@@ -823,7 +866,30 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         promptSecret(rejected ? "密码错误，请重新输入" : "输入远程设备密码", false);
     }
 
+    private void skipTicketToPassword(int gen, NativeSession owner) {
+        if (connection != owner || gen != ticketAttemptGen || authenticated) return;
+        ticketWaiting = false;
+        triedSameAccountTicket = true;
+        ticketAttemptGen++;
+        if (remote != null) remote.setStatus("等待输入密码");
+        promptSecret("输入远程设备密码", false);
+    }
+
+    private String localPeerId() {
+        return AccountSyncClient.normalizeAccountPeerId(NativeSession.localId(this));
+    }
+
+    private boolean isSyncedAccountPeer(String cleanId) {
+        if (cleanId == null || cleanId.isEmpty()) return false;
+        for (String id : syncedOrder) {
+            if (cleanId.equals(AccountSyncClient.normalizeAccountPeerId(id))) return true;
+        }
+        return false;
+    }
+
     private void promptSecret(String title, boolean twoFactor) {
+        ticketWaiting = false;
+        ticketAttemptGen++;
         LinearLayout form = form();
         EditText input = field(form, twoFactor ? "验证码" : "密码", "", twoFactor
                 ? InputType.TYPE_CLASS_NUMBER
@@ -842,6 +908,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                 return;
             }
             if (connection != null) {
+                ticketWaiting = false;
+                ticketAttemptGen++;
+                if (!twoFactor) triedSameAccountTicket = true;
                 remote.setStatus("正在认证");
                 if (twoFactor) connection.authenticate(1, value, "", "");
                 else connection.authenticate(0, "", "", value);
@@ -889,19 +958,19 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     @Override public void showRenameDialog(String id) {
         if (homeDialog != null || connection != null) return;
+        String cleanId = AccountSyncClient.normalizeAccountPeerId(id);
+        if (isAccountLoggedIn() && !AccountSyncClient.isValidAccountPeerId(cleanId)) {
+            toast("该地址不是有效的设备 ID，无法作为账号设备同步备注");
+            return;
+        }
         ConnectionDialog dialog = new ConnectionDialog(this, "重命名设备",
                 "设备 ID " + HomeView.displayPeerId(id), "保存");
         EditText input = dialog.addField("设备名称", "留空则显示设备 ID", readPeerName(id),
                 InputType.TYPE_CLASS_TEXT);
         input.setSelectAllOnFocus(true);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        Runnable submit = () -> {
+        Runnable performSubmit = () -> {
             String name = input.getText().toString().trim();
-            if (!isAccountLoggedIn()) {
-                savePeerName(id, name);
-                dialog.dismiss();
-                return;
-            }
             String baseUrl = resolveApiBaseUrl();
             if (baseUrl == null) {
                 dialog.showError(input, "请先配置自建服务地址");
@@ -911,7 +980,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
             dialog.setActionEnabled(false);
             accountTasks.submit(() -> {
                 AccountSyncClient.SimpleResult result =
-                        AccountSyncClient.renameDevice(baseUrl, token, id, name);
+                        AccountSyncClient.renameDevice(baseUrl, token, cleanId, name);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     dialog.setActionEnabled(true);
@@ -925,11 +994,37 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                         return;
                     }
                     if (!token.equals(accountToken)) return;
-                    savePeerName(id, name);
+                    savePeerName(cleanId, name);
                     dialog.dismiss();
                     refreshAccountDevices(false);
                 });
             });
+        };
+        Runnable submit = () -> {
+            String name = input.getText().toString().trim();
+            if (!isAccountLoggedIn()) {
+                savePeerName(id, name);
+                dialog.dismiss();
+                return;
+            }
+            if (!AccountSyncClient.isValidAccountPeerId(cleanId)) {
+                dialog.showError(input, "该地址不是有效的设备 ID，无法作为账号设备同步备注");
+                return;
+            }
+            if (resolveApiBaseUrl() == null) {
+                dialog.showError(input, "请先配置自建服务地址");
+                return;
+            }
+            if (!isSyncedAccountPeer(cleanId)) {
+                new AlertDialog.Builder(this)
+                        .setTitle("重命名未绑定设备")
+                        .setMessage("该设备尚未加入账号设备列表，设置备注会将其加入账号同步列表（不会开启免密连接）。是否继续？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("继续", (d, w) -> performSubmit.run())
+                        .show();
+                return;
+            }
+            performSubmit.run();
         };
         setSubmitAction(input, EditorInfo.IME_ACTION_DONE, submit);
         input.requestFocus();
@@ -975,6 +1070,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                         .putString(API_SERVER_PREF, enteredApi)
                         .remove("relay_server").remove("approval").remove("force_relay").apply();
                 server = new ServerConfig(normalizedAddress, normalizedKey);
+                accountDevicesLoaded = false;
                 dialog.dismiss();
                 home.clearConnectionFailure();
                 checkServer();
@@ -1149,7 +1245,8 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
 
     private String resolveApiBaseUrl() {
         String idAddr = server != null ? server.address() : preferences.getString("id_server", "");
-        return AccountSyncClient.resolveApiBaseUrl(idAddr, preferences.getString(API_SERVER_PREF, ""));
+        String base = AccountSyncClient.resolveApiBase(preferences.getString(API_SERVER_PREF, ""), idAddr);
+        return base.isEmpty() ? null : base;
     }
 
     private List<String> mergedPeers() {
@@ -1359,6 +1456,7 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     private void applySyncedDevices(List<AccountSyncClient.SyncedDevice> devices) {
+        accountDevicesLoaded = true;
         syncedOrder.clear();
         syncedNames.clear();
         passwordlessPeerIds.clear();
@@ -1377,8 +1475,8 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
                     dev.online() ? NativeSession.PeerStatus.ONLINE : NativeSession.PeerStatus.OFFLINE);
         }
         refreshHomeDeviceList();
-        if (!serverStatuses.isEmpty() && home != null) {
-            home.setPeerStatuses(serverStatuses);
+        if (home != null) {
+            home.mergePeerStatuses(serverStatuses);
         }
         startPeerChecks();
     }
@@ -1387,17 +1485,25 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         if (!isAccountLoggedIn()) return;
         String baseUrl = resolveApiBaseUrl();
         if (baseUrl == null) return;
+        String cleanId = AccountSyncClient.normalizeAccountPeerId(id);
+        if (!AccountSyncClient.isValidAccountPeerId(cleanId)) return;
         String token = accountToken;
         accountTasks.submit(() -> {
             AccountSyncClient.DeviceListResult result =
-                    AccountSyncClient.syncDevice(baseUrl, token, id, deviceName, platform);
-            if (result.ok()) {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        applySyncedDevices(result.devices());
+                    AccountSyncClient.syncDevice(baseUrl, token, cleanId, deviceName, platform);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (result.unauthorized()) {
+                    if (token.equals(accountToken)) {
+                        clearLocalAccountState();
+                        toast("登录已过期，请重新登录");
                     }
-                });
-            }
+                    return;
+                }
+                if (result.ok()) {
+                    applySyncedDevices(result.devices());
+                }
+            });
         });
     }
 
@@ -1409,20 +1515,41 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         accountTasks.submit(() -> {
             AccountSyncClient.KeymapSyncResult res = AccountSyncClient.fetchKeymaps(baseUrl, token);
             if (res.unauthorized()) {
-                runOnUiThread(this::clearLocalAccountState);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (token.equals(accountToken)) {
+                        clearLocalAccountState();
+                        toast("登录已过期，请重新登录");
+                    }
+                });
                 return;
             }
             if (!res.ok()) {
-                runOnUiThread(() -> toast(res.error()));
+                runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) toast(res.error()); });
                 return;
             }
-            KeyMappingPlan.Store.mergeRemoteKeymaps(MainActivity.this, res.plans(), res.selections());
-            if (pushMergedBack) {
-                String plansJson = KeyMappingPlan.Store.exportLocalPlansJson(MainActivity.this);
-                String selectionsJson = KeyMappingPlan.Store.exportLocalSelectionsJson(MainActivity.this);
-                AccountSyncClient.KeymapSyncResult uploaded =
-                        AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson);
-                if (!uploaded.ok()) runOnUiThread(() -> toast(uploaded.error()));
+            if (!token.equals(accountToken)) return;
+            KeyMappingPlan.Store.mergeRemoteKeymaps(MainActivity.this, res.plans(), res.selections(), keyMappingStore);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && connection != null) updateKeyMappingPage();
+            });
+            // 合并后将包含墓碑与本地较新修改的结果回传服务端，使云端与本地收敛一致（pushMergedBack 仅控制是否提示非 401 错误）
+            String plansJson = KeyMappingPlan.Store.exportLocalPlansJson(MainActivity.this);
+            String selectionsJson = KeyMappingPlan.Store.exportLocalSelectionsJson(MainActivity.this);
+            AccountSyncClient.KeymapSyncResult uploaded =
+                    AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson);
+            if (!uploaded.ok()) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (uploaded.unauthorized()) {
+                        if (token.equals(accountToken)) {
+                            clearLocalAccountState();
+                            toast("登录已过期，请重新登录");
+                        }
+                    } else if (pushMergedBack) {
+                        toast(uploaded.error());
+                    }
+                });
             }
         });
     }
@@ -1437,7 +1564,19 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
         accountTasks.submit(() -> {
             AccountSyncClient.KeymapSyncResult result =
                     AccountSyncClient.uploadKeymaps(baseUrl, token, plansJson, selectionsJson);
-            if (!result.ok()) runOnUiThread(() -> toast(result.error()));
+            if (!result.ok()) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (result.unauthorized()) {
+                        if (token.equals(accountToken)) {
+                            clearLocalAccountState();
+                            toast("登录已过期，请重新登录");
+                        }
+                    } else {
+                        toast(result.error());
+                    }
+                });
+            }
         });
     }
 
@@ -1491,15 +1630,17 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     private void logoutAccount() {
         String baseUrl = resolveApiBaseUrl();
         String token = accountToken;
+        String myId = localPeerId();
         clearLocalAccountState();
         toast("已退出账号，仍可免登录使用中转服务");
-        accountTasks.submit(() -> AccountSyncClient.logout(baseUrl, token));
+        accountTasks.submit(() -> AccountSyncClient.logout(baseUrl, token, myId));
     }
 
     private void clearLocalAccountState() {
         accountToken = "";
         accountUsername = "";
         accountSyncing = false;
+        accountDevicesLoaded = false;
         syncedOrder.clear();
         syncedNames.clear();
         passwordlessPeerIds.clear();
@@ -2501,6 +2642,9 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     private void clearSession() {
+        ticketWaiting = false;
+        ticketAttemptGen++;
+        authenticated = false;
         cancelWindowsLogin();
         windowsLoginScope = null;
         windowsAutoUnlockEnabled = false;
@@ -2539,10 +2683,13 @@ public final class MainActivity extends Activity implements HomeView.Actions, Re
     }
 
     @Override protected void onDestroy() {
+        ticketWaiting = false;
+        ticketAttemptGen++;
         stopPeerChecks();
         peerChecks.shutdownNow();
         serverChecks.shutdownNow();
         accountTasks.shutdownNow();
+        ticketTasks.shutdownNow();
         screenshotWriter.shutdown();
         if (pendingScreenshot != null) pendingScreenshot.recycle();
         if (homeDialog != null) homeDialog.dismiss();

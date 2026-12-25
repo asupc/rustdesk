@@ -30,6 +30,7 @@ use serde_json::json;
 use std::{
     error::Error,
     io::{self, ErrorKind},
+    panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -97,14 +98,14 @@ impl UiSink {
     }
 
     fn cancel(&self) {
-        let _state = self.0.resume_state.lock().unwrap();
+        let _state = self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner());
         self.0.cancelled.store(true, Ordering::Release);
         self.0.cancelled_signal.notify_one();
         self.0.foreground_changed.notify_all();
     }
 
     fn set_foreground(&self, foreground: bool) {
-        let mut state = self.0.resume_state.lock().unwrap();
+        let mut state = self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner());
         let in_background = !foreground;
         if state.in_background == in_background {
             return;
@@ -119,16 +120,16 @@ impl UiSink {
     }
 
     fn take_resume_disconnect(&self) -> bool {
-        std::mem::take(&mut self.0.resume_state.lock().unwrap().disconnected)
+        std::mem::take(&mut self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner()).disconnected)
     }
 
     fn wait_for_foreground(&self) -> bool {
-        let state = self.0.resume_state.lock().unwrap();
+        let state = self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self
             .0
             .foreground_changed
             .wait_while(state, |state| state.in_background && !self.cancelled())
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         // 工作线程接下来会建立新连接，旧连接无需再探测。
         state.needs_probe = false;
         !self.cancelled()
@@ -138,7 +139,7 @@ impl UiSink {
         if self.0.reconnect_after_restart.load(Ordering::Acquire) {
             return false;
         }
-        let mut state = self.0.resume_state.lock().unwrap();
+        let mut state = self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.needs_probe
             || expected_probe_id.is_some_and(|id| state.in_background || state.probe_id != id)
         {
@@ -149,7 +150,7 @@ impl UiSink {
     }
 
     pub(crate) fn acknowledge_resume_probe(&self, probe_id: i64) {
-        let mut state = self.0.resume_state.lock().unwrap();
+        let mut state = self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.in_background && state.probe_id == probe_id {
             state.needs_probe = false;
         }
@@ -161,7 +162,7 @@ impl UiSink {
         probe: &mut Option<(i64, Instant)>,
     ) -> bool {
         let probe_id = {
-            let state = self.0.resume_state.lock().unwrap();
+            let state = self.0.resume_state.lock().unwrap_or_else(|e| e.into_inner());
             if state.in_background
                 || !state.needs_probe
                 || self.0.reconnect_after_restart.load(Ordering::Acquire)
@@ -307,23 +308,22 @@ fn java_string(env: &mut JNIEnv, value: &JString) -> jni::errors::Result<String>
 
 pub(crate) fn current_session() -> Option<AndroidSession> {
     ACTIVE
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .filter(|current| !current.sink.cancelled())
         .map(|current| current.session.clone())
 }
 
 fn session_for(token: jlong) -> Option<AndroidSession> {
-    ACTIVE.lock().unwrap().as_ref().and_then(|current| {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|current| {
         (current.token == token && !current.sink.cancelled()).then(|| current.session.clone())
     })
 }
 
 fn keyboard_allowed(session: &AndroidSession) -> bool {
-    *session.server_keyboard_enabled.read().unwrap()
+    *session.server_keyboard_enabled.read().unwrap_or_else(|e| e.into_inner())
         && !session.get_toggle_option("view-only".to_owned())
-        && session.lc.read().unwrap().peer_info.is_some()
+        && session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.is_some()
 }
 
 fn controls_for(token: jlong) -> Option<AndroidSession> {
@@ -337,18 +337,21 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeInit(
     context: JObject,
     app_dir: JString,
 ) {
-    let Ok(app_dir) = java_string(&mut env, &app_dir) else {
-        return;
-    };
-    INIT.call_once(|| {
-        scrap::android::ffi::Java_ffi_FFI_onAppStart(env, class, context);
-        *config::APP_DIR.write().unwrap() = app_dir;
-        #[cfg(debug_assertions)]
-        android_logger::init_once(android_logger::Config::default().with_tag("uuRustDesk"));
-        #[cfg(not(debug_assertions))]
-        crate::platform::android_log::initialize();
-        crate::common::global_init();
-    });
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(app_dir) = java_string(&mut env, &app_dir) else {
+            return;
+        };
+        INIT.call_once(|| {
+            scrap::android::ffi::Java_ffi_FFI_onAppStart(env, class, context);
+            *config::APP_DIR.write().unwrap_or_else(|e| e.into_inner()) = app_dir;
+            #[cfg(debug_assertions)]
+            android_logger::init_once(android_logger::Config::default().with_tag("uuRustDesk"));
+            #[cfg(not(debug_assertions))]
+            crate::platform::android_log::initialize();
+            crate::common::global_init();
+        });
+    }))
+    .unwrap_or(())
 }
 
 #[repr(i32)]
@@ -446,22 +449,25 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeCheckServer(
     address: JString,
     key: JString,
 ) -> jint {
-    let (Ok(address), Ok(key)) = (java_string(&mut env, &address), java_string(&mut env, &key))
-    else {
-        return ServerCheck::Unreachable as jint;
-    };
-    if address.trim().is_empty() {
-        return ServerCheck::Unreachable as jint;
-    }
-    if crate::get_rs_pk(&key).is_none() {
-        return ServerCheck::KeyRejected as jint;
-    }
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-        return ServerCheck::Unreachable as jint;
-    };
-    let result = runtime.block_on(check_server(&address, &key));
-    runtime.shutdown_background();
-    result as jint
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Ok(address), Ok(key)) = (java_string(&mut env, &address), java_string(&mut env, &key))
+        else {
+            return ServerCheck::Unreachable as jint;
+        };
+        if address.trim().is_empty() {
+            return ServerCheck::Unreachable as jint;
+        }
+        if crate::get_rs_pk(&key).is_none() {
+            return ServerCheck::KeyRejected as jint;
+        }
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return ServerCheck::Unreachable as jint;
+        };
+        let result = runtime.block_on(check_server(&address, &key));
+        runtime.shutdown_background();
+        result as jint
+    }))
+    .unwrap_or(ServerCheck::Unreachable as jint)
 }
 
 async fn check_peers(address: &str, peers: Vec<String>) -> ResultType<serde_json::Value> {
@@ -528,22 +534,25 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeCheckPeers(
     address: JString,
     peers: JString,
 ) -> jstring {
-    let mut run = || -> Option<jstring> {
-        let address = java_string(&mut env, &address).ok()?;
-        let peers = java_string(&mut env, &peers).ok()?;
-        let peers: Vec<String> = serde_json::from_str(&peers).ok()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-        let result = runtime.block_on(async {
-            timeout(Duration::from_secs(8), check_peers(&address, peers)).await
-        });
-        runtime.shutdown_background();
-        let statuses = result.ok()?.ok()?;
-        Some(env.new_string(statuses.to_string()).ok()?.into_raw())
-    };
-    run().unwrap_or(ptr::null_mut())
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut run = || -> Option<jstring> {
+            let address = java_string(&mut env, &address).ok()?;
+            let peers = java_string(&mut env, &peers).ok()?;
+            let peers: Vec<String> = serde_json::from_str(&peers).ok()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            let result = runtime.block_on(async {
+                timeout(Duration::from_secs(8), check_peers(&address, peers)).await
+            });
+            runtime.shutdown_background();
+            let statuses = result.ok()?.ok()?;
+            Some(env.new_string(statuses.to_string()).ok()?.into_raw())
+        };
+        run().unwrap_or(ptr::null_mut())
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -555,159 +564,167 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeOpenSelfHosted(
     id_server: JString,
     key: JString,
 ) -> jstring {
-    let mut run = || -> hbb_common::ResultType<()> {
-        let peer = java_string(&mut env, &peer)?;
-        let id_server = java_string(&mut env, &id_server)?;
-        let key = java_string(&mut env, &key)?;
-        if id_server.trim().is_empty() || crate::get_rs_pk(&key).is_none() {
-            hbb_common::bail!("请先配置自建服务地址和 Key");
-        }
-        if peer.contains('@') {
-            hbb_common::bail!("请输入当前自建服务上的设备 ID");
-        }
-        let mut active = ACTIVE.lock().unwrap();
-        if active.is_some() {
-            hbb_common::bail!("上一会话仍在结束，请稍候重试");
-        }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut run = || -> hbb_common::ResultType<()> {
+            let peer = java_string(&mut env, &peer)?;
+            let id_server = java_string(&mut env, &id_server)?;
+            let key = java_string(&mut env, &key)?;
+            if id_server.trim().is_empty() || crate::get_rs_pk(&key).is_none() {
+                hbb_common::bail!("请先配置自建服务地址和 Key");
+            }
+            if peer.contains('@') {
+                hbb_common::bail!("请输入当前自建服务上的设备 ID");
+            }
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if active.is_some() {
+                hbb_common::bail!("上一会话仍在结束，请稍候重试");
+            }
 
-        let sink = UiSink(Arc::new(UiCallbacks {
-            vm: env.get_java_vm()?,
-            target: env.new_global_ref(target)?,
-            token,
-            cancelled: AtomicBool::new(false),
-            cancelled_signal: Notify::new(),
-            reconnect_after_restart: AtomicBool::new(false),
-            connection_interrupted: AtomicBool::new(false),
-            secure: AtomicBool::new(false),
-            trace_keys: AtomicBool::new(false),
-            resume_state: Mutex::new(ResumeState::default()),
-            foreground_changed: Condvar::new(),
-            picture_format: Mutex::new(PictureFormat::default()),
-        }));
-        config::Config::set_option("custom-rendezvous-server".to_owned(), id_server);
-        config::Config::set_option("relay-server".to_owned(), String::new());
-        config::Config::set_option("key".to_owned(), key);
-        LocalConfig::set_remote_id(&peer);
-        let session = Session {
-            ui_handler: AndroidUi {
-                sink: Some(sink.clone()),
-            },
-            server_keyboard_enabled: Arc::new(RwLock::new(true)),
-            server_file_transfer_enabled: Arc::new(RwLock::new(false)),
-            server_clipboard_enabled: Arc::new(RwLock::new(true)),
-            ..Session::default()
-        };
-        session.lc.write().unwrap().initialize(
-            peer,
-            ConnType::DEFAULT_CONN,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "",
-        );
-        if session.get_option("uu-clipboard-set".to_owned()).is_empty()
-            && !session.get_toggle_option("disable-clipboard".to_owned())
-        {
-            session.toggle_option("disable-clipboard".to_owned());
-        }
-        if !session.get_toggle_option("show-remote-cursor".to_owned()) {
-            session.toggle_option("show-remote-cursor".to_owned());
-        }
-        let session = Arc::new(session);
-        *active = Some(ActiveSession {
-            token,
-            session: session.clone(),
-            sink: sink.clone(),
-        });
+            let sink = UiSink(Arc::new(UiCallbacks {
+                vm: env.get_java_vm()?,
+                target: env.new_global_ref(target)?,
+                token,
+                cancelled: AtomicBool::new(false),
+                cancelled_signal: Notify::new(),
+                reconnect_after_restart: AtomicBool::new(false),
+                connection_interrupted: AtomicBool::new(false),
+                secure: AtomicBool::new(false),
+                trace_keys: AtomicBool::new(false),
+                resume_state: Mutex::new(ResumeState::default()),
+                foreground_changed: Condvar::new(),
+                picture_format: Mutex::new(PictureFormat::default()),
+            }));
+            config::Config::set_option("custom-rendezvous-server".to_owned(), id_server);
+            config::Config::set_option("key".to_owned(), key);
+            LocalConfig::set_remote_id(&peer);
+            let session = Session {
+                ui_handler: AndroidUi {
+                    sink: Some(sink.clone()),
+                },
+                server_keyboard_enabled: Arc::new(RwLock::new(true)),
+                server_file_transfer_enabled: Arc::new(RwLock::new(false)),
+                server_clipboard_enabled: Arc::new(RwLock::new(true)),
+                ..Session::default()
+            };
+            session.lc.write().unwrap_or_else(|e| e.into_inner()).initialize(
+                peer,
+                ConnType::DEFAULT_CONN,
+                None,
+                false,
+                None,
+                None,
+                None,
+                "",
+            );
+            if session.get_option("uu-clipboard-set".to_owned()).is_empty()
+                && !session.get_toggle_option("disable-clipboard".to_owned())
+            {
+                session.toggle_option("disable-clipboard".to_owned());
+            }
+            if !session.get_toggle_option("show-remote-cursor".to_owned()) {
+                session.toggle_option("show-remote-cursor".to_owned());
+            }
+            let session = Arc::new(session);
+            *active = Some(ActiveSession {
+                token,
+                session: session.clone(),
+                sink: sink.clone(),
+            });
 
-        let worker = std::thread::Builder::new()
-            .name("uu-rustdesk-session".to_owned())
-            .spawn(move || {
-                let mut connection_interrupted = false;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut restart_retry_started = None;
-                    let mut disconnect_retries = 0;
-                    let mut retrying_after_resume = false;
-                    while !sink.cancelled() {
-                        sink.0.secure.store(false, Ordering::Release);
-                        let round = session.connection_round_state.lock().unwrap().new_round();
-                        let round_started = Instant::now();
-                        io_loop((*session).clone(), round);
-                        sink.0.secure.store(false, Ordering::Release);
-                        connection_interrupted =
-                            sink.0.connection_interrupted.swap(false, Ordering::AcqRel);
-                        if sink.cancelled() {
-                            break;
-                        }
-                        if sink.take_resume_disconnect() {
-                            session.lc.write().unwrap().peer_info = None;
-                            sink.event(r#"{"name":"reconnecting_after_resume"}"#);
-                            if !sink.wait_for_foreground() {
-                                break;
-                            }
-                            retrying_after_resume = true;
-                            continue;
-                        }
-                        if session.lc.read().unwrap().peer_info.is_some() {
-                            retrying_after_resume = false;
-                            // 短暂连上后立刻断开仍累计次数，避免无限重连。
-                            if round_started.elapsed() >= STABLE_CONNECTION_DURATION {
-                                disconnect_retries = 0;
-                            }
-                        }
-                        let (event, wait_intervals) =
-                            if sink.0.reconnect_after_restart.load(Ordering::Acquire) {
-                                let started = restart_retry_started.get_or_insert_with(Instant::now);
-                                if started.elapsed() >= Duration::from_secs(120) {
-                                    break;
-                                }
-                                (r#"{"name":"reconnecting_after_restart"}"#, 12)
-                            } else if connection_interrupted
-                                && disconnect_retries < MAX_DISCONNECT_RETRIES
-                                && !retrying_after_resume
-                            {
-                                disconnect_retries += 1;
-                                (
-                                    r#"{"name":"reconnecting_after_disconnect"}"#,
-                                    4 * disconnect_retries,
-                                )
-                            } else {
-                                break;
-                            };
-                        session.lc.write().unwrap().peer_info = None;
-                        sink.event(event);
-                        for _ in 0..wait_intervals {
+            let worker = std::thread::Builder::new()
+                .name("uu-rustdesk-session".to_owned())
+                .spawn(move || {
+                    let mut connection_interrupted = false;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut restart_retry_started = None;
+                        let mut disconnect_retries = 0;
+                        let mut retrying_after_resume = false;
+                        while !sink.cancelled() {
+                            sink.0.secure.store(false, Ordering::Release);
+                            let round = session.connection_round_state.lock().unwrap_or_else(|e| e.into_inner()).new_round();
+                            let round_started = Instant::now();
+                            io_loop((*session).clone(), round);
+                            sink.0.secure.store(false, Ordering::Release);
+                            connection_interrupted =
+                                sink.0.connection_interrupted.swap(false, Ordering::AcqRel);
                             if sink.cancelled() {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(250));
+                            if sink.take_resume_disconnect() {
+                                session.lc.write().unwrap_or_else(|e| e.into_inner()).peer_info = None;
+                                sink.event(r#"{"name":"reconnecting_after_resume"}"#);
+                                if !sink.wait_for_foreground() {
+                                    break;
+                                }
+                                retrying_after_resume = true;
+                                continue;
+                            }
+                            if session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.is_some() {
+                                retrying_after_resume = false;
+                                // 短暂连上后立刻断开仍累计次数，避免无限重连。
+                                if round_started.elapsed() >= STABLE_CONNECTION_DURATION {
+                                    disconnect_retries = 0;
+                                }
+                            }
+                            let (event, wait_intervals) =
+                                if sink.0.reconnect_after_restart.load(Ordering::Acquire) {
+                                    let started = restart_retry_started.get_or_insert_with(Instant::now);
+                                    if started.elapsed() >= Duration::from_secs(120) {
+                                        break;
+                                    }
+                                    (r#"{"name":"reconnecting_after_restart"}"#, 12)
+                                } else if connection_interrupted
+                                    && disconnect_retries < MAX_DISCONNECT_RETRIES
+                                    && !retrying_after_resume
+                                {
+                                    disconnect_retries += 1;
+                                    (
+                                        r#"{"name":"reconnecting_after_disconnect"}"#,
+                                        4 * disconnect_retries,
+                                    )
+                                } else {
+                                    break;
+                                };
+                            session.lc.write().unwrap_or_else(|e| e.into_inner()).peer_info = None;
+                            sink.event(event);
+                            for _ in 0..wait_intervals {
+                                if sink.cancelled() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
                         }
+                    }));
+                    if result.is_err() {
+                        log::error!("uuRustDesk session loop stopped unexpectedly");
                     }
-                }));
-                if result.is_err() {
-                    log::error!("uuRustDesk session loop stopped unexpectedly");
-                }
-                *ACTIVE.lock().unwrap() = None;
-                if !sink.cancelled() {
-                    sink.event(if result.is_ok() && connection_interrupted {
-                        r#"{"name":"native_closed","reason":"connection_interrupted"}"#
-                    } else {
-                        r#"{"name":"native_closed"}"#
-                    });
-                }
-            });
-        if let Err(error) = worker {
-            *active = None;
-            return Err(error.into());
+                    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    if !sink.cancelled() {
+                        sink.event(if result.is_ok() && connection_interrupted {
+                            r#"{"name":"native_closed","reason":"connection_interrupted"}"#
+                        } else {
+                            r#"{"name":"native_closed"}"#
+                        });
+                    }
+                });
+            if let Err(error) = worker {
+                *active = None;
+                return Err(error.into());
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => ptr::null_mut(),
+            Err(error) => env
+                .new_string(error.to_string())
+                .map(JString::into_raw)
+                .unwrap_or(ptr::null_mut()),
         }
-        Ok(())
-    };
-    match run() {
-        Ok(()) => ptr::null_mut(),
-        Err(error) => env
-            .new_string(error.to_string())
+    }));
+    match result {
+        Ok(result) => result,
+        Err(_) => env
+            .new_string("Native session failed unexpectedly")
             .map(JString::into_raw)
             .unwrap_or(ptr::null_mut()),
     }
@@ -720,9 +737,12 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeSetForeground(
     token: jlong,
     foreground: jboolean,
 ) {
-    if let Some(current) = ACTIVE.lock().unwrap().as_ref().filter(|s| s.token == token) {
-        current.sink.set_foreground(foreground != 0);
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(current) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.token == token) {
+            current.sink.set_foreground(foreground != 0);
+        }
+    }))
+    .unwrap_or(())
 }
 
 #[no_mangle]
@@ -731,10 +751,13 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeClose(
     _class: JClass,
     token: jlong,
 ) {
-    if let Some(current) = ACTIVE.lock().unwrap().as_ref().filter(|s| s.token == token) {
-        current.sink.cancel();
-        current.session.close();
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(current) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.token == token) {
+            current.sink.cancel();
+            current.session.close();
+        }
+    }))
+    .unwrap_or(())
 }
 
 #[no_mangle]
@@ -747,29 +770,32 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeAuthenticate(
     second: JString,
     third: JString,
 ) {
-    let Some(session) = session_for(token) else {
-        return;
-    };
-    let (Ok(first), Ok(second), Ok(third)) = (
-        java_string(&mut env, &first),
-        java_string(&mut env, &second),
-        java_string(&mut env, &third),
-    ) else {
-        return;
-    };
-    match kind {
-        // 通过认证后由 RustDesk 核心保存对应设备的密码。
-        0 => session.login(first, second, third, true),
-        1 if !first.is_empty() => session.send2fa(first, false),
-        2 => session.continue_insecure_connection(first == "yes"),
-        3 => session.send_selected_session_id(first),
-        4 => {
-            if let Ok(index) = first.parse::<i32>() {
-                session.switch_display(index);
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = session_for(token) else {
+            return;
+        };
+        let (Ok(first), Ok(second), Ok(third)) = (
+            java_string(&mut env, &first),
+            java_string(&mut env, &second),
+            java_string(&mut env, &third),
+        ) else {
+            return;
+        };
+        match kind {
+            // 通过认证后由 RustDesk 核心保存对应设备的密码。
+            0 => session.login(first, second, third, true),
+            1 if !first.is_empty() => session.send2fa(first, false),
+            2 => session.continue_insecure_connection(first == "yes"),
+            3 => session.send_selected_session_id(first),
+            4 => {
+                if let Ok(index) = first.parse::<i32>() {
+                    session.switch_display(index);
+                }
             }
+            _ => {}
         }
-        _ => {}
-    }
+    }))
+    .unwrap_or(())
 }
 
 fn supports_windows_login(peer: &PeerInfo) -> bool {
@@ -785,33 +811,36 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeWindowsLogin(
     password: JString,
     activate: jboolean,
 ) -> jboolean {
-    let Some(session) = controls_for(token) else { return 0; };
-    let Some(sink) = &session.ui_handler.sink else { return 0; };
-    if !sink.0.secure.load(Ordering::Acquire)
-        || !session.lc.read().unwrap().peer_info.as_ref().is_some_and(supports_windows_login)
-    {
-        return 0;
-    }
-    if activate != 0 {
-        // 沿用核心自动登录的唤醒方式，等待锁屏封面收起后再单独提交密码。
-        let left = MOUSE_BUTTON_LEFT << 3;
-        for (mask, x, y) in [
-            (left | MOUSE_TYPE_UP, 0, 0),
-            (MOUSE_TYPE_MOVE, 0, 0),
-            (MOUSE_TYPE_MOVE, 3, 3),
-            (left | MOUSE_TYPE_DOWN, 0, 0),
-            (left | MOUSE_TYPE_UP, 0, 0),
-        ] {
-            session.send_mouse(mask, x, y, false, false, false, false);
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = controls_for(token) else { return 0; };
+        let Some(sink) = &session.ui_handler.sink else { return 0; };
+        if !sink.0.secure.load(Ordering::Acquire)
+            || !session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.as_ref().is_some_and(supports_windows_login)
+        {
+            return 0;
         }
-    } else {
-        let Ok(password) = java_string(&mut env, &password) else { return 0; };
-        // 不回退为普通按键输入：被控端须在输入瞬间确认仍处于登录或锁屏界面。
-        let mut message = Message::new();
-        message.set_os_login(OSLogin { password, ..Default::default() });
-        session.send(Data::Message(message));
-    }
-    1
+        if activate != 0 {
+            // 沿用核心自动登录的唤醒方式，等待锁屏封面收起后再单独提交密码。
+            let left = MOUSE_BUTTON_LEFT << 3;
+            for (mask, x, y) in [
+                (left | MOUSE_TYPE_UP, 0, 0),
+                (MOUSE_TYPE_MOVE, 0, 0),
+                (MOUSE_TYPE_MOVE, 3, 3),
+                (left | MOUSE_TYPE_DOWN, 0, 0),
+                (left | MOUSE_TYPE_UP, 0, 0),
+            ] {
+                session.send_mouse(mask, x, y, false, false, false, false);
+            }
+        } else {
+            let Ok(password) = java_string(&mut env, &password) else { return 0; };
+            // 不回退为普通按键输入：被控端须在输入瞬间确认仍处于登录或锁屏界面。
+            let mut message = Message::new();
+            message.set_os_login(OSLogin { password, ..Default::default() });
+            session.send(Data::Message(message));
+        }
+        1
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -824,28 +853,31 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativePointer(
     x: jint,
     y: jint,
 ) {
-    let Some(session) = controls_for(token) else {
-        return;
-    };
-    let mask = match kind {
-        0 => MOUSE_TYPE_MOVE,
-        1 | 2 => {
-            let Some(button) = mouse_button(button) else { return };
-            if kind == 1 {
-                session.send_mouse(MOUSE_TYPE_MOVE, x, y, false, false, false, false);
-            }
-            (button << 3)
-                | if kind == 1 {
-                    MOUSE_TYPE_DOWN
-                } else {
-                    MOUSE_TYPE_UP
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = controls_for(token) else {
+            return;
+        };
+        let mask = match kind {
+            0 => MOUSE_TYPE_MOVE,
+            1 | 2 => {
+                let Some(button) = mouse_button(button) else { return };
+                if kind == 1 {
+                    session.send_mouse(MOUSE_TYPE_MOVE, x, y, false, false, false, false);
                 }
-        }
-        3 => MOUSE_TYPE_WHEEL,
-        4 => MOUSE_TYPE_MOVE_RELATIVE,
-        _ => return,
-    };
-    session.send_mouse(mask, x, y, false, false, false, false);
+                (button << 3)
+                    | if kind == 1 {
+                        MOUSE_TYPE_DOWN
+                    } else {
+                        MOUSE_TYPE_UP
+                    }
+            }
+            3 => MOUSE_TYPE_WHEEL,
+            4 => MOUSE_TYPE_MOVE_RELATIVE,
+            _ => return,
+        };
+        session.send_mouse(mask, x, y, false, false, false, false);
+    }))
+    .unwrap_or(())
 }
 
 fn mouse_button(button: jint) -> Option<i32> {
@@ -871,16 +903,19 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeMappingButton(
     y: jint,
     modifiers: jint,
 ) {
-    let (Some(session), Some(button)) = (controls_for(token), mouse_button(button)) else {
-        return;
-    };
-    let alt = modifiers & 1 != 0;
-    let ctrl = modifiers & 2 != 0;
-    let shift = modifiers & 4 != 0;
-    let command = modifiers & 8 != 0;
-    let (x, y) = if relative != 0 { (0, 0) } else { (x, y) };
-    let kind = if down != 0 { MOUSE_TYPE_DOWN } else { MOUSE_TYPE_UP };
-    session.send_mouse((button << 3) | kind, x, y, alt, ctrl, shift, command);
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(session), Some(button)) = (controls_for(token), mouse_button(button)) else {
+            return;
+        };
+        let alt = modifiers & 1 != 0;
+        let ctrl = modifiers & 2 != 0;
+        let shift = modifiers & 4 != 0;
+        let command = modifiers & 8 != 0;
+        let (x, y) = if relative != 0 { (0, 0) } else { (x, y) };
+        let kind = if down != 0 { MOUSE_TYPE_DOWN } else { MOUSE_TYPE_UP };
+        session.send_mouse((button << 3) | kind, x, y, alt, ctrl, shift, command);
+    }))
+    .unwrap_or(())
 }
 
 fn supports_extension(peer: &PeerInfo, key: &str) -> bool {
@@ -913,35 +948,38 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeTabletTouch(
     origin_y: jint,
     cancelled: jboolean,
 ) {
-    let session = if cancelled != 0 { session_for(token) } else { controls_for(token) };
-    let Some(session) = session else { return };
-    if !(0..=10).contains(&count)
-        || !session.lc.read().unwrap().peer_info.as_ref().map_or(false, supports_tablet_touch)
-    {
-        return;
-    }
-    let mut frame = UuTabletFrame::new();
-    frame.cancelled = cancelled != 0;
-    if !frame.cancelled && count > 0 {
-        let mut values = [0; 30];
-        let values = &mut values[..count as usize * 3];
-        if env.get_int_array_region(&contacts, 0, values).is_err() {
+    catch_unwind(AssertUnwindSafe(|| {
+        let session = if cancelled != 0 { session_for(token) } else { controls_for(token) };
+        let Some(session) = session else { return };
+        if !(0..=10).contains(&count)
+            || !session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.as_ref().map_or(false, supports_tablet_touch)
+        {
             return;
         }
-        for contact in values.chunks_exact(3) {
-            frame.contacts.push(UuTabletContact {
-                id: contact[0] as u32,
-                x: contact[1].saturating_add(origin_x),
-                y: contact[2].saturating_add(origin_y),
-                ..Default::default()
-            });
+        let mut frame = UuTabletFrame::new();
+        frame.cancelled = cancelled != 0;
+        if !frame.cancelled && count > 0 {
+            let mut values = [0; 30];
+            let values = &mut values[..count as usize * 3];
+            if env.get_int_array_region(&contacts, 0, values).is_err() {
+                return;
+            }
+            for contact in values.chunks_exact(3) {
+                frame.contacts.push(UuTabletContact {
+                    id: contact[0] as u32,
+                    x: contact[1].saturating_add(origin_x),
+                    y: contact[2].saturating_add(origin_y),
+                    ..Default::default()
+                });
+            }
         }
-    }
-    let mut touch = TouchEvent::new();
-    touch.set_uu_tablet_frame(frame);
-    let mut pointer = PointerDeviceEvent::new();
-    pointer.set_touch_event(touch);
-    crate::client::send_pointer_device_event(pointer, false, false, false, false, &*session);
+        let mut touch = TouchEvent::new();
+        touch.set_uu_tablet_frame(frame);
+        let mut pointer = PointerDeviceEvent::new();
+        pointer.set_touch_event(touch);
+        crate::client::send_pointer_device_event(pointer, false, false, false, false, &*session);
+    }))
+    .unwrap_or(())
 }
 
 #[no_mangle]
@@ -953,45 +991,48 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeKey(
     mode: jint,
     modifiers: jint,
 ) {
-    let Some(session) = session_for(token) else { return; };
-    if !keyboard_allowed(&session) {
-        if let Some(sink) = session.ui_handler.sink.as_ref().filter(|sink| sink.tracing_keys()) {
-            sink.event(&json!({"name": "input_key_blocked"}).to_string());
-        }
-        return;
-    }
-    if !(0..=2).contains(&mode) {
-        return;
-    }
-    let Ok(key) = java_string(&mut env, &key) else { return; };
-    let control_key = match key.as_str() {
-        "CTRL_ALT_DEL" if mode == 2 => {
-            session.ctrl_alt_del();
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = session_for(token) else { return; };
+        if !keyboard_allowed(&session) {
+            if let Some(sink) = session.ui_handler.sink.as_ref().filter(|sink| sink.tracing_keys()) {
+                sink.event(&json!({"name": "input_key_blocked"}).to_string());
+            }
             return;
         }
-        "LOCK_SCREEN" if mode == 2 => {
-            session.lock_screen();
+        if !(0..=2).contains(&mode) {
             return;
         }
-        "VK_NUMLOCK" => Some(ControlKey::NumLock),
-        "VK_NUMPAD_ENTER" => Some(ControlKey::NumpadEnter),
-        _ => None,
-    };
-    let alt = modifiers & 1 != 0;
-    let ctrl = modifiers & 2 != 0;
-    let shift = modifiers & 4 != 0;
-    let command = modifiers & 8 != 0;
-    if let Some(control_key) = control_key {
-        let mut event = KeyEvent::new();
-        event.set_control_key(control_key);
-        event.mode = KeyboardMode::Legacy.into();
-        event.down = mode == 1;
-        event.press = mode == 2;
-        crate::keyboard::client::legacy_modifiers(&mut event, alt, ctrl, shift, command);
-        session.send_key_event(&event);
-    } else {
-        session.input_key(&key, mode != 0, mode == 2, alt, ctrl, shift, command);
-    }
+        let Ok(key) = java_string(&mut env, &key) else { return; };
+        let control_key = match key.as_str() {
+            "CTRL_ALT_DEL" if mode == 2 => {
+                session.ctrl_alt_del();
+                return;
+            }
+            "LOCK_SCREEN" if mode == 2 => {
+                session.lock_screen();
+                return;
+            }
+            "VK_NUMLOCK" => Some(ControlKey::NumLock),
+            "VK_NUMPAD_ENTER" => Some(ControlKey::NumpadEnter),
+            _ => None,
+        };
+        let alt = modifiers & 1 != 0;
+        let ctrl = modifiers & 2 != 0;
+        let shift = modifiers & 4 != 0;
+        let command = modifiers & 8 != 0;
+        if let Some(control_key) = control_key {
+            let mut event = KeyEvent::new();
+            event.set_control_key(control_key);
+            event.mode = KeyboardMode::Legacy.into();
+            event.down = mode == 1;
+            event.press = mode == 2;
+            crate::keyboard::client::legacy_modifiers(&mut event, alt, ctrl, shift, command);
+            session.send_key_event(&event);
+        } else {
+            session.input_key(&key, mode != 0, mode == 2, alt, ctrl, shift, command);
+        }
+    }))
+    .unwrap_or(())
 }
 
 #[no_mangle]
@@ -1001,10 +1042,13 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeSetKeyTracing(
     token: jlong,
     enabled: jboolean,
 ) -> jboolean {
-    let Some(session) = session_for(token) else { return 0; };
-    let Some(sink) = &session.ui_handler.sink else { return 0; };
-    sink.0.trace_keys.store(enabled != 0, Ordering::Relaxed);
-    1
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = session_for(token) else { return 0; };
+        let Some(sink) = &session.ui_handler.sink else { return 0; };
+        sink.0.trace_keys.store(enabled != 0, Ordering::Relaxed);
+        1
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -1014,12 +1058,15 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeSetVoiceCapture(
     token: jlong,
     enabled: jboolean,
 ) {
-    if session_for(token).is_none() {
-        return;
-    }
-    if let Ok(name) = env.new_string("audio") {
-        scrap::android::ffi::Java_ffi_FFI_setFrameRawEnable(env, class, name, enabled);
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if session_for(token).is_none() {
+            return;
+        }
+        if let Ok(name) = env.new_string("audio") {
+            scrap::android::ffi::Java_ffi_FFI_setFrameRawEnable(env, class, name, enabled);
+        }
+    }))
+    .unwrap_or(())
 }
 
 #[no_mangle]
@@ -1029,9 +1076,12 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeVoiceFrame(
     token: jlong,
     buffer: JObject,
 ) {
-    if session_for(token).is_some() {
-        scrap::android::ffi::Java_ffi_FFI_onAudioFrameUpdate(env, class, buffer);
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if session_for(token).is_some() {
+            scrap::android::ffi::Java_ffi_FFI_onAudioFrameUpdate(env, class, buffer);
+        }
+    }))
+    .unwrap_or(())
 }
 
 // RustDesk 自定义画质按 0.02 倍基准码率步进，服务端最高接受 40 倍。
@@ -1092,12 +1142,12 @@ impl PictureFormat {
 
 fn picture_format(session: &AndroidSession) -> PictureFormat {
     session.ui_handler.sink.as_ref()
-        .map(|sink| sink.0.picture_format.lock().unwrap().clone())
+        .map(|sink| sink.0.picture_format.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_default()
 }
 
 fn picture_max_fps(session: &AndroidSession) -> i32 {
-    session.lc.read().unwrap().peer_info.as_ref()
+    session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.as_ref()
         .and_then(|peer| serde_json::from_str::<serde_json::Value>(&peer.platform_additions).ok())
         .and_then(|options| options["uu_max_fps"].as_i64())
         .map(|fps| fps.clamp(1, 144) as i32)
@@ -1199,27 +1249,44 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeSettings(
     _class: JClass,
     token: jlong,
 ) -> jstring {
-    let Some(session) = session_for(token) else {
-        return ptr::null_mut();
-    };
-    let (vp8, av1, h264, h265) = session.alternative_codecs();
-    let value = json!({
-        "codec": session.get_option("codec-preference".to_owned()),
-        "vp8": vp8, "av1": av1, "h264": h264, "h265": h265,
-        "view_only": session.get_toggle_option("view-only".to_owned()),
-        "quality": session.get_image_quality(),
-        "picture": picture_settings(&session),
-        "bitrate": session.get_custom_image_quality().first().copied().unwrap_or(50),
-        "fps": session.get_option("custom-fps".to_owned()).parse::<i32>().unwrap_or(30),
-        "audio": !session.get_toggle_option("disable-audio".to_owned()),
-        "clipboard": !session.get_toggle_option("disable-clipboard".to_owned()),
-        "lock_after": session.get_toggle_option("lock-after-session-end".to_owned()),
-        "privacy": session.get_toggle_option("privacy-mode".to_owned()),
-        "windows_login": session.lc.read().unwrap().peer_info.as_ref().is_some_and(supports_windows_login),
-    });
-    env.new_string(value.to_string())
-        .map(JString::into_raw)
-        .unwrap_or(ptr::null_mut())
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = session_for(token) else {
+            return ptr::null_mut();
+        };
+        let (vp8, av1, h264, h265) = session.alternative_codecs();
+        let value = json!({
+            "codec": session.get_option("codec-preference".to_owned()),
+            "vp8": vp8, "av1": av1, "h264": h264, "h265": h265,
+            "view_only": session.get_toggle_option("view-only".to_owned()),
+            "quality": session.get_image_quality(),
+            "picture": picture_settings(&session),
+            "bitrate": session.get_custom_image_quality().first().copied().unwrap_or(50),
+            "fps": session.get_option("custom-fps".to_owned()).parse::<i32>().unwrap_or(30),
+            "audio": !session.get_toggle_option("disable-audio".to_owned()),
+            "clipboard": !session.get_toggle_option("disable-clipboard".to_owned()),
+            "lock_after": session.get_toggle_option("lock-after-session-end".to_owned()),
+            "privacy": session.get_toggle_option("privacy-mode".to_owned()),
+            "windows_login": session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.as_ref().is_some_and(supports_windows_login),
+        });
+        env.new_string(value.to_string())
+            .map(JString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeLocalId(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let id = config::Config::get_id();
+        env.new_string(id)
+            .map(JString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -1233,122 +1300,125 @@ pub extern "system" fn Java_com_uurustdesk_NativeSession_nativeCommand(
     second: jint,
     third: jint,
 ) {
-    let Some(session) = session_for(token) else {
-        return;
-    };
-    let (Ok(command), Ok(value)) = (java_string(&mut env, &command), java_string(&mut env, &value)) else {
-        return;
-    };
-    if session.lc.read().unwrap().peer_info.is_none() {
-        return;
-    }
-    match command.as_str() {
-        "picture_format" if first > 0 && second > 0 => {
-            let Some(sink) = &session.ui_handler.sink else { return; };
-            let format = PictureFormat { width: first as u32, height: second as u32, codec: value };
-            let changed = {
-                let mut current = sink.0.picture_format.lock().unwrap();
-                if *current == format { false } else { *current = format; true }
-            };
-            if changed {
-                if picture_custom(&session) {
-                    apply_picture_bitrate(&session, None);
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(session) = session_for(token) else {
+            return;
+        };
+        let (Ok(command), Ok(value)) = (java_string(&mut env, &command), java_string(&mut env, &value)) else {
+            return;
+        };
+        if session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.is_none() {
+            return;
+        }
+        match command.as_str() {
+            "picture_format" if first > 0 && second > 0 => {
+                let Some(sink) = &session.ui_handler.sink else { return; };
+                let format = PictureFormat { width: first as u32, height: second as u32, codec: value };
+                let changed = {
+                    let mut current = sink.0.picture_format.lock().unwrap_or_else(|e| e.into_inner());
+                    if *current == format { false } else { *current = format; true }
+                };
+                if changed {
+                    if picture_custom(&session) {
+                        apply_picture_bitrate(&session, None);
+                    }
+                    session.set_custom_fps(picture_fps(&session));
                 }
-                session.set_custom_fps(picture_fps(&session));
             }
-        }
-        "picture_fps" if (1..=picture_max_fps(&session)).contains(&first) => {
-            session.set_custom_fps(first);
-        }
-        "picture_preset" => apply_picture_preset(&session, &value),
-        "picture_mode" if value == "custom" => apply_picture_bitrate(&session, None),
-        "picture_mode" if value == "preset" => {
-            let preset = picture_preset(&session);
-            apply_picture_preset(&session, &preset);
-        }
-        "picture_bitrate" if first > 0 => apply_picture_bitrate(&session, Some(first)),
-        "quality" if matches!(value.as_str(), "low" | "balanced" | "best") => {
-            session.save_image_quality(value);
-        }
-        "custom_quality" if (10..=100).contains(&first) && (5..=120).contains(&second) => {
-            session.save_custom_image_quality(first);
-            session.set_custom_fps(second);
-        }
-        "fps" if (5..=120).contains(&first) => {
-            if session.get_image_quality() != "custom" {
-                let quality = session.get_custom_image_quality().first().copied().unwrap_or(50);
-                session.save_custom_image_quality(quality);
+            "picture_fps" if (1..=picture_max_fps(&session)).contains(&first) => {
+                session.set_custom_fps(first);
             }
-            session.set_custom_fps(first);
-        }
-        "codec" => {
-            let (vp8, av1, h264, h265) = session.alternative_codecs();
-            let supported = match value.as_str() {
-                "auto" | "vp9" => true,
-                "vp8" => vp8,
-                "av1" => av1,
-                "h264" => h264,
-                "h265" => h265,
-                _ => false,
-            };
-            if supported {
-                session.set_option("codec-preference".to_owned(), value);
-                session.update_supported_decodings();
+            "picture_preset" => apply_picture_preset(&session, &value),
+            "picture_mode" if value == "custom" => apply_picture_bitrate(&session, None),
+            "picture_mode" if value == "preset" => {
+                let preset = picture_preset(&session);
+                apply_picture_preset(&session, &preset);
             }
-        }
-        "resolution" if controls_for(token).is_some() && first >= 0 && second > 0 && third > 0 => {
-            session.change_resolution(first, second, third);
-        }
-        "refresh" if first >= 0 => session.refresh_video(first),
-        "audio" => session.toggle_option("disable-audio".to_owned()),
-        "voice_start" => session.request_voice_call(),
-        "voice_stop" => session.close_voice_call(),
-        "clipboard" if controls_for(token).is_some() => {
-            session.set_option("uu-clipboard-set".to_owned(), "Y".to_owned());
-            session.toggle_option("disable-clipboard".to_owned());
-        }
-        "view_only" if *session.server_keyboard_enabled.read().unwrap() => {
-            session.toggle_option("view-only".to_owned());
-        }
-        "lock_after" if controls_for(token).is_some() => session.toggle_option("lock-after-session-end".to_owned()),
-        "privacy" if controls_for(token).is_some() && session.is_privacy_mode_supported() => {
-            let enabled = session.get_toggle_option("privacy-mode".to_owned());
-            let implementation = session.get_option("privacy-mode-impl-key".to_owned());
-            session.toggle_privacy_mode(implementation, !enabled);
-        }
-        "restart" if controls_for(token).is_some() => {
-            if let Some(sink) = session.ui_handler.android_cancel_sink() {
-                sink.0.reconnect_after_restart.store(true, Ordering::Release);
+            "picture_bitrate" if first > 0 => apply_picture_bitrate(&session, Some(first)),
+            "quality" if matches!(value.as_str(), "low" | "balanced" | "best") => {
+                session.save_image_quality(value);
             }
-            session.restart_remote_device();
-        }
-        "key_mapping_gamepad" | "key_mapping_gamepad_reset" => {
-            let disconnect = command == "key_mapping_gamepad_reset";
-            if !disconnect && controls_for(token).is_none() {
-                return;
+            "custom_quality" if (10..=100).contains(&first) && (5..=120).contains(&second) => {
+                session.save_custom_image_quality(first);
+                session.set_custom_fps(second);
             }
-            if !session.lc.read().unwrap().peer_info.as_ref()
-                .is_some_and(|peer| supports_extension(peer, "uu_virtual_gamepad"))
-            {
-                return;
+            "fps" if (5..=120).contains(&first) => {
+                if session.get_image_quality() != "custom" {
+                    let quality = session.get_custom_image_quality().first().copied().unwrap_or(50);
+                    session.save_custom_image_quality(quality);
+                }
+                session.set_custom_fps(first);
             }
-            let mut message = Message::new();
-            message.set_uu_gamepad_state(UuGamepadState {
-                digital: first as u32,
-                left: second as u32,
-                right: third as u32,
-                disconnect,
-                ..Default::default()
-            });
-            session.send(Data::Message(message));
+            "codec" => {
+                let (vp8, av1, h264, h265) = session.alternative_codecs();
+                let supported = match value.as_str() {
+                    "auto" | "vp9" => true,
+                    "vp8" => vp8,
+                    "av1" => av1,
+                    "h264" => h264,
+                    "h265" => h265,
+                    _ => false,
+                };
+                if supported {
+                    session.set_option("codec-preference".to_owned(), value);
+                    session.update_supported_decodings();
+                }
+            }
+            "resolution" if controls_for(token).is_some() && first >= 0 && second > 0 && third > 0 => {
+                session.change_resolution(first, second, third);
+            }
+            "refresh" if first >= 0 => session.refresh_video(first),
+            "audio" => session.toggle_option("disable-audio".to_owned()),
+            "voice_start" => session.request_voice_call(),
+            "voice_stop" => session.close_voice_call(),
+            "clipboard" if controls_for(token).is_some() => {
+                session.set_option("uu-clipboard-set".to_owned(), "Y".to_owned());
+                session.toggle_option("disable-clipboard".to_owned());
+            }
+            "view_only" if *session.server_keyboard_enabled.read().unwrap_or_else(|e| e.into_inner()) => {
+                session.toggle_option("view-only".to_owned());
+            }
+            "lock_after" if controls_for(token).is_some() => session.toggle_option("lock-after-session-end".to_owned()),
+            "privacy" if controls_for(token).is_some() && session.is_privacy_mode_supported() => {
+                let enabled = session.get_toggle_option("privacy-mode".to_owned());
+                let implementation = session.get_option("privacy-mode-impl-key".to_owned());
+                session.toggle_privacy_mode(implementation, !enabled);
+            }
+            "restart" if controls_for(token).is_some() => {
+                if let Some(sink) = session.ui_handler.android_cancel_sink() {
+                    sink.0.reconnect_after_restart.store(true, Ordering::Release);
+                }
+                session.restart_remote_device();
+            }
+            "key_mapping_gamepad" | "key_mapping_gamepad_reset" => {
+                let disconnect = command == "key_mapping_gamepad_reset";
+                if !disconnect && controls_for(token).is_none() {
+                    return;
+                }
+                if !session.lc.read().unwrap_or_else(|e| e.into_inner()).peer_info.as_ref()
+                    .is_some_and(|peer| supports_extension(peer, "uu_virtual_gamepad"))
+                {
+                    return;
+                }
+                let mut message = Message::new();
+                message.set_uu_gamepad_state(UuGamepadState {
+                    digital: first as u32,
+                    left: second as u32,
+                    right: third as u32,
+                    disconnect,
+                    ..Default::default()
+                });
+                session.send(Data::Message(message));
+            }
+            "clipboard_text" if session.is_text_clipboard_required() && value.len() <= 256 * 1024 => {
+                let mut message = Message::new();
+                message.set_clipboard(Clipboard { content: value.into_bytes().into(), ..Default::default() });
+                session.send(Data::Message(message));
+            }
+            _ => {}
         }
-        "clipboard_text" if session.is_text_clipboard_required() && value.len() <= 256 * 1024 => {
-            let mut message = Message::new();
-            message.set_clipboard(Clipboard { content: value.into_bytes().into(), ..Default::default() });
-            session.send(Data::Message(message));
-        }
-        _ => {}
-    }
+    }))
+    .unwrap_or(())
 }
 
 // 安卓精简核心通过当前会话传递文本剪贴板，不需要 Flutter 的剪贴板管理对象。
@@ -1425,10 +1495,10 @@ impl InvokeUiSession for AndroidUi {
     fn set_peer_info(&self, peer: &PeerInfo) {
         if let Some(sink) = &self.sink {
             // 重连后等待首帧确认分辨率，再恢复目标码率与帧率。
-            *sink.0.picture_format.lock().unwrap() = PictureFormat::default();
+            *sink.0.picture_format.lock().unwrap_or_else(|e| e.into_inner()) = PictureFormat::default();
             if sink.0.reconnect_after_restart.swap(false, Ordering::AcqRel) {
                 if let Some(session) = session_for(sink.0.token) {
-                    session.lc.write().unwrap().clear_restarting_remote_device();
+                    session.lc.write().unwrap_or_else(|e| e.into_inner()).clear_restarting_remote_device();
                 }
             }
         }

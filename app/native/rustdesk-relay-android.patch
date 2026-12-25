@@ -1,5 +1,5 @@
 diff --git a/src/client.rs b/src/client.rs
-index 8539e2d..5fbc9a5 100644
+index 0eaa633..9627d66 100644
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -116,6 +116,11 @@ const MAX_DECODE_FAIL_COUNTER: usize = 3;
@@ -35,58 +35,49 @@ index 8539e2d..5fbc9a5 100644
              loop {
                  let remaining = attempt_deadline.saturating_duration_since(Instant::now());
                  if remaining.is_zero() {
-@@ -1120,10 +1128,22 @@ impl Client {
+@@ -1120,10 +1128,15 @@ impl Client {
                          // coordinates a FRESH uuid via the rendezvous server, so it works even if
                          // the raced create_relay already consumed the original uuid pairing.
                          let relay_server_rr = rr.relay_server.clone();
-+                        let dial_relay_server = Self::resolve_effective_relay_server(
+-                        let fut = Self::create_relay(
++                        let relay_candidates = Self::relay_server_candidates(
 +                            &rr.relay_server,
 +                            &Config::get_option("relay-server"),
 +                            &rendezvous_server,
 +                        );
-+                        if dial_relay_server != rr.relay_server.trim() {
-+                            log::info!(
-+                                "Overriding non-global peer relay server {} with {}",
-+                                rr.relay_server,
-+                                dial_relay_server
-+                            );
-+                        }
-                         let fut = Self::create_relay(
++                        let fut = Self::create_relay_with_candidates(
                              &peer,
                              rr.uuid,
 -                            rr.relay_server,
-+                            dial_relay_server,
++                            relay_candidates,
                              &key,
                              conn_type,
                              my_addr.is_ipv4(),
-@@ -1842,7 +1862,98 @@ impl Client {
+@@ -1842,7 +1855,156 @@ impl Client {
          if !succeed {
              bail!("Timeout");
          }
 -        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
-+        let dial_relay_server = Self::resolve_effective_relay_server(
++        let candidates = Self::relay_server_candidates(
 +            &relay_server,
 +            &Config::get_option("relay-server"),
 +            rendezvous_server,
 +        );
-+        if dial_relay_server != relay_server.trim() {
-+            log::info!(
-+                "Overriding non-global request_relay server {} with {}",
-+                relay_server,
-+                dial_relay_server
-+            );
-+        }
-+        Self::create_relay(peer, uuid, dial_relay_server, key, conn_type, ipv4).await
++        Self::create_relay_with_candidates(peer, uuid, candidates, key, conn_type, ipv4).await
 +    }
 +
 +    fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
 +        match ip {
 +            std::net::IpAddr::V4(v4) => {
++                let octets = v4.octets();
++                // RFC 6598 CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
++                let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
 +                v4.is_private()
 +                    || v4.is_loopback()
 +                    || v4.is_link_local()
 +                    || v4.is_unspecified()
 +                    || v4.is_broadcast()
++                    || is_cgnat
 +            }
 +            std::net::IpAddr::V6(v6) => {
 +                let segs = v6.segments();
@@ -131,6 +122,9 @@ index 8539e2d..5fbc9a5 100644
 +        s
 +    }
 +
++    // Only classifies IP literals here: doing synchronous DNS lookups on hostnames would block
++    // the async runtime. Hostname candidates are kept and dialed inside create_relay_with_candidates'
++    // per-attempt timeout, then fall back to the next candidate on failure.
 +    fn is_non_global_ip_host(addr: &str) -> bool {
 +        Self::extract_host_from_addr(addr)
 +            .parse::<std::net::IpAddr>()
@@ -138,28 +132,86 @@ index 8539e2d..5fbc9a5 100644
 +            .unwrap_or(false)
 +    }
 +
-+    pub(crate) fn resolve_effective_relay_server(
++    const RELAY_CANDIDATE_FAILOVER_TIMEOUT_MS: u64 = 3_000;
++
++    /// Ordered, deduplicated (non-empty) relay dial candidates: reported relay first, then explicit
++    /// user `relay-server`, then the public-reachable guess derived from the rendezvous server.
++    /// Nothing (in particular LAN/CGNAT reported relays) is dropped up front.
++    pub(crate) fn relay_server_candidates(
 +        reported_relay: &str,
 +        configured_relay: &str,
 +        rendezvous_server: &str,
-+    ) -> String {
-+        let reported = reported_relay.trim();
-+        if !reported.is_empty() && !Self::is_non_global_ip_host(reported) {
-+            return reported.to_owned();
-+        }
-+        let configured = configured_relay.trim();
-+        if !configured.is_empty() && !Self::is_non_global_ip_host(configured) {
-+            return configured.to_owned();
-+        }
++    ) -> Vec<String> {
++        let mut candidates: Vec<String> = Vec::new();
++        let mut push_candidate = |raw: &str| {
++            let s = raw.trim();
++            if s.is_empty() {
++                return;
++            }
++            let normalized = check_port(s, RELAY_PORT);
++            if !candidates.contains(&normalized) {
++                candidates.push(normalized);
++            }
++        };
++        push_candidate(reported_relay);
++        push_candidate(configured_relay);
 +        let rendezvous = rendezvous_server.trim();
-+        if !rendezvous.is_empty() && !Self::is_non_global_ip_host(rendezvous) {
-+            return crate::increase_port(rendezvous, 1);
++        if !rendezvous.is_empty() {
++            push_candidate(&crate::increase_port(rendezvous, 1));
 +        }
-+        reported.to_owned()
++        candidates
++    }
++
++    /// Try candidates sequentially. Non-final candidates and non-global IP candidates get a short
++    /// timeout so an unreachable LAN address cannot stall for 18s per resolved IP; the last
++    /// remaining (usually public) candidate keeps the standard CONNECT_TIMEOUT budget. Overall
++    /// timeout also bounds DNS resolution inside create_relay. All must fail before returning Err.
++    async fn create_relay_with_candidates(
++        peer: &str,
++        uuid: String,
++        candidates: Vec<String>,
++        key: &str,
++        conn_type: ConnType,
++        ipv4: bool,
++    ) -> ResultType<Stream> {
++        if candidates.is_empty() {
++            bail!("No relay server candidate available");
++        }
++        log::info!("Relay dial candidates in order: {:?}", candidates);
++        let mut last_error = String::new();
++        for (idx, candidate) in candidates.iter().enumerate() {
++            let is_last = idx + 1 == candidates.len();
++            let timeout_ms = if is_last && !Self::is_non_global_ip_host(candidate) {
++                CONNECT_TIMEOUT
++            } else {
++                Self::RELAY_CANDIDATE_FAILOVER_TIMEOUT_MS
++            };
++            match timeout(
++                timeout_ms,
++                Self::create_relay(peer, uuid.clone(), candidate.clone(), key, conn_type, ipv4),
++            )
++            .await
++            {
++                Ok(Ok(conn)) => return Ok(conn),
++                Ok(Err(err)) => {
++                    log::warn!("Relay candidate {} failed: {}", candidate, err);
++                    last_error = format!("{}: {}", candidate, err);
++                }
++                Err(_) => {
++                    log::warn!(
++                        "Relay candidate {} timed out after {} ms",
++                        candidate,
++                        timeout_ms
++                    );
++                    last_error = format!("{}: timeout after {} ms", candidate, timeout_ms);
++                }
++            }
++        }
++        bail!("All relay candidates failed, last error: {}", last_error)
      }
  
      /// Create a relay connection to the server.
-@@ -5954,3 +6065,59 @@ mod kx_tests {
+@@ -5954,3 +6116,125 @@ mod kx_tests {
          assert!(!seen.decrypted && !decrypted);
      }
  }
@@ -169,43 +221,109 @@ index 8539e2d..5fbc9a5 100644
 +    use super::*;
 +
 +    #[test]
-+    fn resolve_effective_relay_server_rewrites_private_ip_for_external_clients() {
++    fn relay_candidates_keep_reported_and_fall_back_to_public_relay() {
 +        assert_eq!(
-+            Client::resolve_effective_relay_server(
-+                "192.168.1.71",
-+                "",
-+                "rustdesk.678120.cn:21116"
-+            ),
-+            "rustdesk.678120.cn:21117"
++            Client::relay_server_candidates("192.168.1.71", "", "rustdesk.678120.cn:21116"),
++            vec!["192.168.1.71:21117", "rustdesk.678120.cn:21117"]
 +        );
 +        assert_eq!(
-+            Client::resolve_effective_relay_server(
++            Client::relay_server_candidates(
 +                "192.168.1.71:21117",
 +                "rustdesk.678120.cn",
 +                "rustdesk.678120.cn:21116"
 +            ),
-+            "rustdesk.678120.cn"
++            vec!["192.168.1.71:21117", "rustdesk.678120.cn:21117"]
 +        );
 +        assert_eq!(
-+            Client::resolve_effective_relay_server(
++            Client::relay_server_candidates(
++                "nas.lan:21117",
++                "100.64.1.5",
++                "rustdesk.678120.cn:21116"
++            ),
++            vec![
++                "nas.lan:21117",
++                "100.64.1.5:21117",
++                "rustdesk.678120.cn:21117"
++            ]
++        );
++        assert_eq!(
++            Client::relay_server_candidates("[fd00::1]:21117", "", "rustdesk.678120.cn:21116"),
++            vec!["[fd00::1]:21117", "rustdesk.678120.cn:21117"]
++        );
++        assert_eq!(
++            Client::relay_server_candidates("", "", "rustdesk.678120.cn:21116"),
++            vec!["rustdesk.678120.cn:21117"]
++        );
++        assert_eq!(
++            Client::relay_server_candidates("", "", ""),
++            Vec::<String>::new()
++        );
++    }
++
++    #[test]
++    fn relay_candidates_dedup_and_preserve_priority_order() {
++        assert_eq!(
++            Client::relay_server_candidates(
 +                "rustdesk.678120.cn",
-+                "",
++                "rustdesk.678120.cn:21117",
 +                "rustdesk.678120.cn:21116"
 +            ),
-+            "rustdesk.678120.cn"
++            vec!["rustdesk.678120.cn:21117"]
 +        );
 +        assert_eq!(
-+            Client::resolve_effective_relay_server("192.168.1.71", "", "192.168.1.71:21116"),
-+            "192.168.1.71"
-+        );
-+        assert_eq!(
-+            Client::resolve_effective_relay_server(
-+                "[fd00::1]:21117",
-+                "",
-+                "rustdesk.678120.cn:21116"
++            Client::relay_server_candidates(
++                "192.168.1.71:21117",
++                "192.168.1.71",
++                "192.168.1.71:21116"
 +            ),
-+            "rustdesk.678120.cn:21117"
++            vec!["192.168.1.71:21117"]
 +        );
++        assert_eq!(
++            Client::relay_server_candidates(
++                "10.0.0.2:21117",
++                "10.0.0.1:21117",
++                "relay.example.com:21116"
++            ),
++            vec![
++                "10.0.0.2:21117",
++                "10.0.0.1:21117",
++                "relay.example.com:21117"
++            ]
++        );
++    }
++
++    #[test]
++    fn non_global_ip_covers_cgnat_and_private_ranges() {
++        for ip in [
++            "100.64.0.0",
++            "100.100.1.2",
++            "100.127.255.255",
++            "192.168.1.71",
++            "10.0.0.1",
++            "172.16.0.1",
++            "127.0.0.1",
++            "169.254.1.1",
++            "::1",
++            "fd00::1",
++            "::ffff:100.64.1.1",
++        ] {
++            assert!(
++                Client::is_non_global_ip(ip.parse().unwrap()),
++                "{} should be non-global",
++                ip
++            );
++        }
++        for ip in ["100.63.255.255", "100.128.0.0", "8.8.8.8", "203.0.113.1"] {
++            assert!(
++                !Client::is_non_global_ip(ip.parse().unwrap()),
++                "{} should be global",
++                ip
++            );
++        }
++        assert!(Client::is_non_global_ip_host("100.64.0.10:21117"));
++        assert!(Client::is_non_global_ip_host("[fd00::1]:21117"));
++        assert!(!Client::is_non_global_ip_host("nas.lan:21117"));
++        assert!(Client::RELAY_CANDIDATE_FAILOVER_TIMEOUT_MS < CONNECT_TIMEOUT);
 +    }
 +
 +    #[test]

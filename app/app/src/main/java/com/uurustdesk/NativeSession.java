@@ -94,6 +94,18 @@ final class NativeSession {
         return statuses;
     }
 
+    static String localId(Context context) {
+        if (!AVAILABLE) return "";
+        try {
+            if (!initialize(context)) return "";
+            String id = nativeLocalId();
+            return id == null ? "" : id;
+        } catch (LinkageError ignored) {
+            // 旧原生核心未导出该方法时回退为空串。
+            return "";
+        }
+    }
+
     String start(Context context, String peer, String idServer, String key) {
         if (!AVAILABLE) {
             return "当前安装包缺少 RustDesk 原生核心，请先构建 arm64-v8a 核心。";
@@ -262,6 +274,7 @@ final class NativeSession {
     private static native void nativeInit(Context context, String directory);
     private static native int nativeCheckServer(String address, String key);
     private static native String nativeCheckPeers(String address, String peers);
+    private static native String nativeLocalId();
     private native String nativeOpenSelfHosted(long token, String peer, String idServer, String key);
     private static native void nativeSetForeground(long token, boolean foreground);
     private static native void nativeClose(long token);

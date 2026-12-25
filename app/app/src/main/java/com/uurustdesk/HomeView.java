@@ -391,6 +391,26 @@ public final class HomeView extends LinearLayout {
         }
     }
 
+    /** 仅合并传入设备的状态，不清空未包含的最近设备缓存，也不重置其徽章。 */
+    void mergePeerStatuses(Map<String, NativeSession.PeerStatus> statuses) {
+        if (statuses == null || statuses.isEmpty()) return;
+        for (Map.Entry<String, PeerItem> entry : peerItems.entrySet()) {
+            String id = entry.getKey();
+            if (!statuses.containsKey(id)) continue;
+            NativeSession.PeerStatus next = statuses.get(id);
+            if (next == null) next = NativeSession.PeerStatus.UNKNOWN;
+            if (next != peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN)) {
+                updatePeerStatus(next, entry.getValue());
+            }
+        }
+        for (Map.Entry<String, NativeSession.PeerStatus> entry : statuses.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                peerStatuses.put(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    /** 全量替换在线状态缓存（未包含的设备重置为 UNKNOWN）。 */
     void setPeerStatuses(Map<String, NativeSession.PeerStatus> statuses) {
         for (Map.Entry<String, PeerItem> entry : peerItems.entrySet()) {
             String id = entry.getKey();

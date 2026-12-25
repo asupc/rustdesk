@@ -26,6 +26,7 @@ final class KeyMappingPlan {
     private static final int MAX_BYTES = 512 * 1024;
     private static final int MAX_KEYS = 128;
     private static final int MAX_STEPS = 100;
+    private static final Object PLANS_LOCK = new Object();
 
     enum Type {
         KEY("single_key", "单键", 18), COMBO("combination_key", "组合键", 22),
@@ -330,6 +331,7 @@ final class KeyMappingPlan {
     String id = UUID.randomUUID().toString();
     String name;
     String source = "";
+    long updatedAt;
     boolean gamepad;
     final ViewControl viewControl = new ViewControl();
     final ArrayList<Key> keys = new ArrayList<>();
@@ -343,6 +345,7 @@ final class KeyMappingPlan {
         if (array == null && !json.has("config_info")) throw new JSONException("缺少方案内容");
         KeyMappingPlan plan = new KeyMappingPlan(limited(info.optString("name", "新建方案"), 40));
         plan.id = json.optString("local_id", plan.id);
+        plan.updatedAt = json.optLong("updatedAt", json.optLong("updated_at", 0L));
         plan.source = limited(info.optString("source"), 80);
         String planType = info.optString("plan_type");
         plan.gamepad = "gamepad".equalsIgnoreCase(planType) || "2".equals(planType);
@@ -366,7 +369,8 @@ final class KeyMappingPlan {
         for (Key key : keys) array.put(key.json());
         return new JSONObject().put("local_id", id).put("config_info", new JSONObject().put("name", name)
                 .put("source", source).put("plan_type", gamepad ? "gamepad" : "keyboard"))
-                .put("game_view_control", viewControl.json()).put("virtual_keys", array);
+                .put("game_view_control", viewControl.json()).put("virtual_keys", array)
+                .put("updatedAt", updatedAt);
     }
 
     KeyMappingPlan copy() {
@@ -446,64 +450,167 @@ final class KeyMappingPlan {
 
         static String exportLocalPlansJson(Context context) {
             SharedPreferences prefs = context.getSharedPreferences("key_mapping", Context.MODE_PRIVATE);
-            return prefs.getString("plans", "[]");
+            synchronized (PLANS_LOCK) {
+                // 云端 plans 数组同时携带墓碑项，旧客户端 read() 因缺少 config_info/virtual_keys 会安全跳过
+                JSONArray result = new JSONArray();
+                try {
+                    JSONArray local = new JSONArray(prefs.getString("plans", "[]"));
+                    for (int i = 0; i < local.length(); i++) {
+                        JSONObject item = local.optJSONObject(i);
+                        if (item != null) result.put(item);
+                    }
+                    JSONObject tombs = readTombstonesJson(prefs);
+                    java.util.Iterator<String> ids = tombs.keys();
+                    while (ids.hasNext()) {
+                        String id = ids.next();
+                        long deletedAt = tombs.optLong(id, 0L);
+                        result.put(new JSONObject().put("local_id", id).put("deleted", true)
+                                .put("updatedAt", deletedAt).put("deletedAt", deletedAt));
+                    }
+                } catch (JSONException ignored) {}
+                return result.toString();
+            }
         }
 
         static String exportLocalSelectionsJson(Context context) {
             SharedPreferences prefs = context.getSharedPreferences("key_mapping", Context.MODE_PRIVATE);
-            JSONObject selections = new JSONObject();
-            for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
-                String key = entry.getKey();
-                if (key != null && key.startsWith("selected.") && entry.getValue() instanceof String value) {
-                    try {
-                        selections.put(key.substring("selected.".length()), value);
-                    } catch (JSONException ignored) {}
+            synchronized (PLANS_LOCK) {
+                JSONObject selections = new JSONObject();
+                for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                    String key = entry.getKey();
+                    if (key != null && key.startsWith("selected.") && entry.getValue() instanceof String value) {
+                        try {
+                            selections.put(key.substring("selected.".length()), value);
+                        } catch (JSONException ignored) {}
+                    }
                 }
+                return selections.toString();
             }
-            return selections.toString();
         }
 
         static int mergeRemoteKeymaps(Context context, JSONArray remotePlans, JSONObject remoteSelections) {
+            return mergeRemoteKeymaps(context, remotePlans, remoteSelections, null);
+        }
+
+        static int mergeRemoteKeymaps(Context context, JSONArray remotePlans,
+                JSONObject remoteSelections, Store activeStore) {
             SharedPreferences prefs = context.getSharedPreferences("key_mapping", Context.MODE_PRIVATE);
-            java.util.LinkedHashMap<String, JSONObject> byId = new java.util.LinkedHashMap<>();
-            try {
-                JSONArray local = new JSONArray(prefs.getString("plans", "[]"));
-                for (int i = 0; i < local.length(); i++) {
-                    JSONObject item = local.optJSONObject(i);
-                    if (item == null) continue;
-                    String id = item.optString("local_id", "").trim();
-                    if (!id.isEmpty()) byId.put(id, item);
+            int count;
+            synchronized (PLANS_LOCK) {
+                java.util.LinkedHashMap<String, JSONObject> localPlans = new java.util.LinkedHashMap<>();
+                try {
+                    JSONArray local = new JSONArray(prefs.getString("plans", "[]"));
+                    for (int i = 0; i < local.length(); i++) {
+                        JSONObject item = local.optJSONObject(i);
+                        if (item == null || item.optBoolean("deleted", false)) continue;
+                        String id = item.optString("local_id", "").trim();
+                        if (!id.isEmpty() && !DEFAULT_ID.equals(id)) localPlans.put(id, item);
+                    }
+                } catch (JSONException ignored) {}
+                JSONObject localTombJson = readTombstonesJson(prefs);
+                java.util.LinkedHashMap<String, Long> mergedTombs = new java.util.LinkedHashMap<>();
+                java.util.Iterator<String> ltKeys = localTombJson.keys();
+                while (ltKeys.hasNext()) {
+                    String id = ltKeys.next();
+                    if (!id.isEmpty() && !DEFAULT_ID.equals(id)) mergedTombs.put(id, localTombJson.optLong(id, 0L));
                 }
-            } catch (JSONException ignored) {}
-            if (remotePlans != null) {
-                for (int i = 0; i < remotePlans.length(); i++) {
-                    JSONObject item = remotePlans.optJSONObject(i);
-                    if (item == null) continue;
-                    try {
-                        KeyMappingPlan validated = read(item);
-                        if (validated != null && !DEFAULT_ID.equals(validated.id)) {
-                            byId.put(validated.id, validated.json());
+
+                java.util.LinkedHashMap<String, JSONObject> remoteLive = new java.util.LinkedHashMap<>();
+                java.util.LinkedHashMap<String, Long> remoteTombs = new java.util.LinkedHashMap<>();
+                if (remotePlans != null) {
+                    for (int i = 0; i < remotePlans.length(); i++) {
+                        JSONObject item = remotePlans.optJSONObject(i);
+                        if (item == null) continue;
+                        if (item.optBoolean("deleted", false)) {
+                            String tid = item.optString("local_id", item.optString("id", "")).trim();
+                            if (tid.isEmpty() || DEFAULT_ID.equals(tid)) continue;
+                            long deletedAt = item.optLong("deletedAt", item.optLong("updatedAt", 0L));
+                            Long prev = remoteTombs.get(tid);
+                            if (prev == null || deletedAt > prev) remoteTombs.put(tid, deletedAt);
+                            continue;
                         }
-                    } catch (JSONException ignored) {
-                        // 忽略远端格式异常的单条方案，避免破坏本地已有方案
+                        try {
+                            KeyMappingPlan validated = read(item);
+                            if (validated == null || DEFAULT_ID.equals(validated.id)) continue;
+                            validated.id = validated.id.trim();
+                            if (validated.id.isEmpty()) continue;
+                            JSONObject planJson = validated.json();
+                            JSONObject prev = remoteLive.get(validated.id);
+                            if (prev == null || planJson.optLong("updatedAt", 0L) >= prev.optLong("updatedAt", 0L)) {
+                                remoteLive.put(validated.id, planJson);
+                            }
+                        } catch (JSONException ignored) {
+                            // 忽略远端格式异常的单条方案，避免破坏本地已有方案
+                        }
                     }
                 }
-            }
-            JSONArray merged = new JSONArray();
-            for (JSONObject obj : byId.values()) merged.put(obj);
-            SharedPreferences.Editor editor = prefs.edit().putString("plans", merged.toString());
-            if (remoteSelections != null) {
-                java.util.Iterator<String> keys = remoteSelections.keys();
-                while (keys.hasNext()) {
-                    String device = keys.next();
-                    String planId = remoteSelections.optString(device, "").trim();
-                    if (!device.isEmpty() && !planId.isEmpty()) {
-                        editor.putString("selected." + device, planId);
+                for (java.util.Map.Entry<String, Long> entry : remoteTombs.entrySet()) {
+                    Long prev = mergedTombs.get(entry.getKey());
+                    if (prev == null || entry.getValue() > prev) mergedTombs.put(entry.getKey(), entry.getValue());
+                }
+
+                java.util.LinkedHashSet<String> allIds = new java.util.LinkedHashSet<>();
+                allIds.addAll(localPlans.keySet());
+                allIds.addAll(mergedTombs.keySet());
+                allIds.addAll(remoteLive.keySet());
+                allIds.addAll(remoteTombs.keySet());
+                java.util.LinkedHashMap<String, JSONObject> mergedPlans = new java.util.LinkedHashMap<>();
+                for (String id : allIds) {
+                    JSONObject lp = localPlans.get(id);
+                    JSONObject rp = remoteLive.get(id);
+                    JSONObject bestPlan = lp;
+                    long bestUpdated = lp != null ? lp.optLong("updatedAt", 0L) : -1L;
+                    if (rp != null) {
+                        long ru = rp.optLong("updatedAt", 0L);
+                        if (bestPlan == null || ru > bestUpdated) {
+                            bestPlan = rp;
+                            bestUpdated = ru;
+                        }
+                    }
+                    Long tomb = mergedTombs.get(id);
+                    long deletedAt = tomb != null ? tomb : -1L;
+                    if (bestPlan != null && bestUpdated > deletedAt) {
+                        mergedPlans.put(id, bestPlan);
+                        mergedTombs.remove(id);
+                    } else if (tomb != null) {
+                        mergedTombs.put(id, deletedAt);
                     }
                 }
+
+                JSONArray merged = new JSONArray();
+                for (JSONObject obj : mergedPlans.values()) merged.put(obj);
+                JSONObject mergedTombJson = new JSONObject();
+                try {
+                    for (java.util.Map.Entry<String, Long> entry : mergedTombs.entrySet()) {
+                        mergedTombJson.put(entry.getKey(), entry.getValue());
+                    }
+                } catch (JSONException ignored) {}
+                SharedPreferences.Editor editor = prefs.edit()
+                        .putString("plans", merged.toString())
+                        .putString("plan_tombstones", mergedTombJson.toString());
+                if (remoteSelections != null) {
+                    java.util.Iterator<String> keys = remoteSelections.keys();
+                    while (keys.hasNext()) {
+                        String device = keys.next();
+                        String planId = remoteSelections.optString(device, "").trim();
+                        if (!device.isEmpty() && !planId.isEmpty()) {
+                            editor.putString("selected." + device, planId);
+                        }
+                    }
+                }
+                editor.apply();
+                if (activeStore != null) activeStore.reload();
+                count = merged.length();
             }
-            editor.apply();
-            return merged.length();
+            return count;
+        }
+
+        private static JSONObject readTombstonesJson(SharedPreferences prefs) {
+            try {
+                return new JSONObject(prefs.getString("plan_tombstones", "{}"));
+            } catch (JSONException ignored) {
+                return new JSONObject();
+            }
         }
 
         private static void notifySyncChanged() {
@@ -527,12 +634,21 @@ final class KeyMappingPlan {
             }
             plan.id = DEFAULT_ID;
             builtin = plan;
+            synchronized (PLANS_LOCK) {
+                loadOwnLocked();
+            }
+        }
+
+        private void loadOwnLocked() {
+            own.clear();
             try {
                 JSONArray plans = new JSONArray(preferences.getString("plans", "[]"));
                 for (int i = 0; i < plans.length(); i++) {
                     try {
-                        KeyMappingPlan local = read(plans.getJSONObject(i));
-                        if (find(local.id) == null) own.add(local);
+                        JSONObject item = plans.getJSONObject(i);
+                        if (item.optBoolean("deleted", false)) continue;
+                        KeyMappingPlan local = read(item);
+                        if (!local.id.isEmpty() && find(local.id) == null) own.add(local);
                     } catch (JSONException ignored) {
                         // 跳过损坏的单条方案，保留其余方案。
                     }
@@ -542,47 +658,96 @@ final class KeyMappingPlan {
             }
         }
 
+        public void reload() {
+            synchronized (PLANS_LOCK) {
+                loadOwnLocked();
+            }
+        }
+
         KeyMappingPlan builtin() { return builtin; }
-        List<KeyMappingPlan> own() { return new ArrayList<>(own); }
+        List<KeyMappingPlan> own() {
+            synchronized (PLANS_LOCK) {
+                return new ArrayList<>(own);
+            }
+        }
 
         KeyMappingPlan current() {
-            KeyMappingPlan plan = find(preferences.getString(selection, DEFAULT_ID));
-            return plan == null ? builtin : plan;
+            synchronized (PLANS_LOCK) {
+                KeyMappingPlan plan = find(preferences.getString(selection, DEFAULT_ID));
+                return plan == null ? builtin : plan;
+            }
         }
 
         KeyMappingPlan find(String id) {
-            if (DEFAULT_ID.equals(id)) return builtin;
-            for (KeyMappingPlan plan : own) if (plan.id.equals(id)) return plan;
-            return null;
+            synchronized (PLANS_LOCK) {
+                if (DEFAULT_ID.equals(id)) return builtin;
+                for (KeyMappingPlan plan : own) if (plan.id.equals(id)) return plan;
+                return null;
+            }
         }
 
-        void select(KeyMappingPlan plan) { preferences.edit().putString(selection, plan.id).apply(); notifySyncChanged(); }
+        void select(KeyMappingPlan plan) {
+            synchronized (PLANS_LOCK) {
+                preferences.edit().putString(selection, plan.id).apply();
+            }
+            notifySyncChanged();
+        }
 
         boolean save(KeyMappingPlan plan, boolean apply) {
-            KeyMappingPlan existing = find(plan.id);
-            ArrayList<KeyMappingPlan> next = new ArrayList<>(own);
-            if (existing == builtin) return false;
-            if (existing == null) next.add(plan);
-            else next.set(next.indexOf(existing), plan);
-            return persist(next, apply ? plan.id : null);
+            boolean ok;
+            synchronized (PLANS_LOCK) {
+                KeyMappingPlan existing = find(plan.id);
+                if (existing == builtin) return false;
+                ArrayList<KeyMappingPlan> next = new ArrayList<>(own);
+                if (existing == null) next.add(plan);
+                else next.set(next.indexOf(existing), plan);
+                plan.updatedAt = System.currentTimeMillis();
+                JSONObject tombs = readTombstonesJson(preferences);
+                tombs.remove(plan.id);
+                ok = persist(next, apply ? plan.id : null, tombs);
+            }
+            if (ok) notifySyncChanged();
+            return ok;
         }
 
         boolean remove(KeyMappingPlan plan) {
-            ArrayList<KeyMappingPlan> next = new ArrayList<>(own);
-            if (!next.remove(plan)) return false;
-            return persist(next, current() == plan ? DEFAULT_ID : null);
+            boolean ok;
+            synchronized (PLANS_LOCK) {
+                ArrayList<KeyMappingPlan> next = new ArrayList<>(own);
+                boolean removed = false;
+                for (int i = 0; i < next.size(); i++) {
+                    if (next.get(i).id.equals(plan.id)) {
+                        next.remove(i);
+                        removed = true;
+                        break;
+                    }
+                }
+                if (!removed) return false;
+                KeyMappingPlan selectedPlan = current();
+                String selected = selectedPlan != null && selectedPlan.id.equals(plan.id) ? DEFAULT_ID : null;
+                JSONObject tombs = readTombstonesJson(preferences);
+                try {
+                    tombs.put(plan.id, System.currentTimeMillis());
+                } catch (JSONException error) {
+                    return false;
+                }
+                ok = persist(next, selected, tombs);
+            }
+            if (ok) notifySyncChanged();
+            return ok;
         }
 
-        private boolean persist(ArrayList<KeyMappingPlan> next, String selected) {
+        private boolean persist(ArrayList<KeyMappingPlan> next, String selected, JSONObject tombstones) {
             try {
                 JSONArray json = new JSONArray();
                 for (KeyMappingPlan plan : next) json.put(plan.json());
-                SharedPreferences.Editor editor = preferences.edit().putString("plans", json.toString());
+                SharedPreferences.Editor editor = preferences.edit()
+                        .putString("plans", json.toString())
+                        .putString("plan_tombstones", tombstones.toString());
                 if (selected != null) editor.putString(selection, selected);
                 editor.apply();
                 own.clear();
                 own.addAll(next);
-                notifySyncChanged();
                 return true;
             } catch (JSONException error) {
                 return false;
