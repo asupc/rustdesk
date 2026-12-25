@@ -159,8 +159,8 @@ fn validate_account_credentials(username: &str, password: &str) -> ResultType<()
     if username.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!("Username must not contain whitespace or control characters");
     }
-    if password.len() < 6 || password.len() > 128 {
-        bail!("Password length must be between 6 and 128 characters");
+    if password.chars().count() < 6 || password.len() > 72 {
+        bail!("Password must be at least 6 characters and at most 72 UTF-8 bytes (bcrypt limit)");
     }
     Ok(())
 }
@@ -276,5 +276,19 @@ fn main() {
             }
         }
         _ => print_help(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn account_password_rules_match_api_bcrypt_limits() {
+        assert!(super::validate_account_credentials("alice", "123456").is_ok());
+        assert!(super::validate_account_credentials("alice", "密码密码密码").is_ok());
+        assert!(super::validate_account_credentials("alice", &"a".repeat(72)).is_ok());
+        assert!(super::validate_account_credentials("alice", &"a".repeat(73)).is_err());
+        assert!(super::validate_account_credentials("alice", &"密".repeat(36)).is_err());
+        assert!(super::validate_account_credentials("alice", "12345").is_err());
+        assert!(super::validate_account_credentials("alice", "密码1234").is_ok());
     }
 }

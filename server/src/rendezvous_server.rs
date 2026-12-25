@@ -1431,6 +1431,7 @@ fn is_non_global_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
@@ -1711,6 +1712,16 @@ mod tests {
             // the oldest half is evicted and the newest kept
             assert_eq!(lock.front().unwrap().to_id, format!("peer{}", max % 31));
             assert_eq!(lock.back().unwrap().to_id, format!("peer{}", (max * 2 - 1) % 31));
+        }
+    }
+
+    #[test]
+    fn non_global_ip_covers_cgnat_range() {
+        for ip in ["100.64.0.0", "100.64.1.1", "100.100.50.1", "100.127.255.255"] {
+            assert!(is_non_global_ip(ip.parse().unwrap()), "{ip} should be non-global");
+        }
+        for ip in ["100.63.255.255", "100.128.0.0", "8.8.8.8"] {
+            assert!(!is_non_global_ip(ip.parse().unwrap()), "{ip} should be global");
         }
     }
 
