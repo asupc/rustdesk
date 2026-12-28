@@ -1,4 +1,12 @@
-use super::{validate_install_app_name, CursorData, ResultType};
+use super::{
+    validate_install_app_name,
+    windows_session::{
+        launch_server_guarded, next_valid_session_transition, poll_next_session_id,
+        resolve_expected_active_session_id, resolve_timeout_session_action,
+        valid_windows_session_id, TimeoutSessionAction,
+    },
+    CursorData, ResultType,
+};
 use crate::{
     common::{PORTABLE_APPNAME_RUNTIME_ENV_KEY, PORTABLE_EXE_PATH_ENV_KEY},
     custom_server::*,
@@ -615,19 +623,11 @@ pub fn get_current_session_id(share_rdp: bool) -> DWORD {
 #[inline]
 fn resolve_expected_active_session_id_for_service(session_id: u32) -> Option<u32> {
     let share_rdp_enabled = is_share_rdp();
-    if get_available_sessions(false)
-        .iter()
-        .any(|e| e.sid == session_id)
-    {
-        return Some(session_id);
-    }
-    let current_active_session =
-        unsafe { get_current_session(if share_rdp_enabled { TRUE } else { FALSE }) };
-    if current_active_session == u32::MAX {
-        None
-    } else {
-        Some(current_active_session)
-    }
+    resolve_expected_active_session_id(
+        session_id,
+        |sid| get_available_sessions(false).iter().any(|e| e.sid == sid),
+        || unsafe { get_current_session(if share_rdp_enabled { TRUE } else { FALSE }) },
+    )
 }
 
 #[inline]
@@ -704,7 +704,11 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
 
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
-    let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+    let mut h_process = if let Some(initial_session_id) = valid_windows_session_id(session_id) {
+        launch_server(initial_session_id, true).await.unwrap_or(NULL)
+    } else {
+        NULL
+    };
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     loop {
@@ -712,15 +716,16 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             .iter()
             .map(|e| e.sid)
             .collect();
-        if !sids.contains(&session_id) || !is_share_rdp() {
-            let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
-                session_id = current_active_session;
-                // https://github.com/rustdesk/rustdesk/discussions/10039
-                let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
-                if count == 0 {
-                    h_process = launch_server(session_id, true).await.unwrap_or(NULL);
-                }
+        if let Some(next_session_id) =
+            poll_next_session_id(session_id, &sids, is_share_rdp(), || unsafe {
+                get_current_session(share_rdp())
+            })
+        {
+            session_id = next_session_id;
+            // https://github.com/rustdesk/rustdesk/discussions/10039
+            let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+            if count == 0 {
+                h_process = launch_server(session_id, true).await.unwrap_or(NULL);
             }
         }
         let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
@@ -747,18 +752,14 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                 send_sas();
                             }
                             ipc::Data::UserSid(usid) => {
-                                if let Some(usid) = usid {
-                                    if session_id != usid {
-                                        log::info!(
-                                            "session changed from {} to {}",
-                                            session_id,
-                                            usid
-                                        );
-                                        session_id = usid;
-                                        stored_usid = Some(session_id);
-                                        h_process =
-                                            launch_server(session_id, true).await.unwrap_or(NULL);
-                                    }
+                                if let Some(usid) = usid.and_then(|usid| {
+                                    next_valid_session_transition(session_id, usid)
+                                }) {
+                                    log::info!("session changed from {} to {}", session_id, usid);
+                                    session_id = usid;
+                                    stored_usid = Some(session_id);
+                                    h_process =
+                                        launch_server(session_id, true).await.unwrap_or(NULL);
                                 }
                             }
                             _ => {}
@@ -771,18 +772,26 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 // timeout
                 unsafe {
                     let tmp = get_current_session(share_rdp());
-                    if tmp == 0xFFFFFFFF {
-                        continue;
-                    }
                     let mut close_sent = false;
-                    if tmp != session_id && stored_usid != Some(session_id) {
-                        log::info!("session changed from {} to {}", session_id, tmp);
-                        session_id = tmp;
-                        let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
-                        if count == 0 {
-                            send_close_async("").await.ok();
-                            close_sent = true;
+                    match resolve_timeout_session_action(session_id, stored_usid, tmp) {
+                        TimeoutSessionAction::Skip => {
+                            continue;
                         }
+                        TimeoutSessionAction::SwitchTo(next_session_id) => {
+                            log::info!(
+                                "session changed from {} to {}",
+                                session_id,
+                                next_session_id
+                            );
+                            session_id = next_session_id;
+                            let count =
+                                ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                            if count == 0 {
+                                send_close_async("").await.ok();
+                                close_sent = true;
+                            }
+                        }
+                        TimeoutSessionAction::KeepCurrent => {}
                     }
                     let mut exit_code: DWORD = 0;
                     if h_process.is_null()
@@ -823,15 +832,22 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
 }
 
 async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDLE> {
-    if close_first {
-        // in case started some elsewhere
-        send_close_async("").await.ok();
-    }
-    let cmd = format!(
-        "\"{}\" --server",
-        std::env::current_exe()?.to_str().unwrap_or("")
-    );
-    launch_privileged_process(session_id, &cmd)
+    launch_server_guarded(
+        session_id,
+        close_first,
+        || async {
+            // in case started some elsewhere
+            send_close_async("").await.ok();
+        },
+        |valid_session_id| {
+            let cmd = format!(
+                "\"{}\" --server",
+                std::env::current_exe()?.to_str().unwrap_or("")
+            );
+            launch_privileged_process(valid_session_id, &cmd)
+        },
+    )
+    .await
 }
 
 pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HANDLE> {

@@ -8,6 +8,9 @@ pub use windows::*;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(any(windows, test))]
+mod windows_session;
+
 #[cfg(windows)]
 pub mod win_device;
 
