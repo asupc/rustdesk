@@ -1742,9 +1742,9 @@ impl Client {
                 }
             }
             if !relay_server.is_empty() {
-                const MAX_DIRECT_WITH_RELAY_MS: u64 = 3500;
-                if connect_timeout > MAX_DIRECT_WITH_RELAY_MS {
-                    connect_timeout = MAX_DIRECT_WITH_RELAY_MS;
+                let max_direct_with_relay_ms = if direct_failures > 0 { 1500 } else { 3500 };
+                if connect_timeout > max_direct_with_relay_ms {
+                    connect_timeout = max_direct_with_relay_ms;
                 }
             }
             if connect_timeout < MIN {
@@ -2226,6 +2226,7 @@ impl Client {
         const GLOBAL_CANDIDATE_TIMEOUT_MS: u64 = 4_000;
         const NON_GLOBAL_FALLBACK_TIMEOUT_MS: u64 = 1_500;
         const DNS_TIMEOUT_MS: u64 = 2_000;
+        const STAGGER_STEP_MS: u64 = 250;
         let candidates = build_relay_candidates(
             reported_relay,
             configured_relay,
@@ -2234,8 +2235,8 @@ impl Client {
         if candidates.is_empty() {
             bail!("No relay server available");
         }
-        let mut last_err: Option<hbb_common::anyhow::Error> = None;
         let total_candidates = candidates.len();
+        let mut futs: Vec<BoxFuture<'_, ResultType<Stream>>> = Vec::with_capacity(total_candidates);
         for (idx, candidate) in candidates.into_iter().enumerate() {
             let is_non_global = Self::is_non_global_ip_host(&candidate);
             let candidate_timeout_ms = if idx + 1 < total_candidates && is_non_global {
@@ -2243,83 +2244,98 @@ impl Client {
             } else {
                 GLOBAL_CANDIDATE_TIMEOUT_MS
             };
-            log::info!(
-                "Trying relay candidate {} (non_global={}, timeout_ms={})",
-                candidate,
-                is_non_global,
-                candidate_timeout_ms
-            );
-            let dial = check_port(&candidate, RELAY_PORT);
-            // With SOCKS the proxy resolves names; a local lookup could fail on reachable names.
-            if Config::get_socks().is_none() {
-                let host = Self::extract_host_from_addr(&dial);
-                if !host.is_empty() {
-                    let port = dial
-                        .rsplit_once(':')
-                        .and_then(|(_, p)| p.parse::<u16>().ok())
-                        .unwrap_or(RELAY_PORT as u16);
+            let stagger_ms = (idx as u64) * STAGGER_STEP_MS;
+            let uuid_owned = uuid.to_owned();
+            futs.push(
+                async move {
+                    if stagger_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+                    }
+                    log::info!(
+                        "Trying relay candidate {} (non_global={}, timeout_ms={}, stagger_ms={})",
+                        candidate,
+                        is_non_global,
+                        candidate_timeout_ms,
+                        stagger_ms
+                    );
+                    let dial = check_port(&candidate, RELAY_PORT);
+                    // With SOCKS the proxy resolves names; a local lookup could fail on reachable names.
+                    if Config::get_socks().is_none() {
+                        let host = Self::extract_host_from_addr(&dial);
+                        if !host.is_empty() {
+                            let port = dial
+                                .rsplit_once(':')
+                                .and_then(|(_, p)| p.parse::<u16>().ok())
+                                .unwrap_or(RELAY_PORT as u16);
+                            match timeout(
+                                DNS_TIMEOUT_MS,
+                                tokio::net::lookup_host((host, port)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(addrs)) => {
+                                    if addrs.into_iter().next().is_none() {
+                                        log::warn!(
+                                            "Relay candidate {} resolved to no addresses",
+                                            candidate
+                                        );
+                                        bail!("Relay candidate {} resolved to no addresses", candidate);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    log::warn!(
+                                        "Failed to resolve relay candidate {} ({})",
+                                        candidate,
+                                        e
+                                    );
+                                    return Err(anyhow!(
+                                        "Failed to resolve relay candidate {}: {}",
+                                        candidate,
+                                        e
+                                    ));
+                                }
+                                Err(_) => {
+                                    log::warn!(
+                                        "DNS lookup timed out for relay candidate {}",
+                                        candidate
+                                    );
+                                    bail!("DNS lookup timed out for relay candidate {}", candidate);
+                                }
+                            }
+                        }
+                    }
                     match timeout(
-                        DNS_TIMEOUT_MS,
-                        tokio::net::lookup_host((host, port)),
+                        candidate_timeout_ms,
+                        Self::create_relay(
+                            peer,
+                            uuid_owned,
+                            candidate.clone(),
+                            key,
+                            conn_type,
+                            ipv4,
+                        ),
                     )
                     .await
                     {
-                        Ok(Ok(addrs)) => {
-                            if addrs.into_iter().next().is_none() {
-                                log::warn!(
-                                    "Relay candidate {} resolved to no addresses, trying next",
-                                    candidate
-                                );
-                                continue;
-                            }
-                        }
+                        Ok(Ok(conn)) => Ok(conn),
                         Ok(Err(e)) => {
-                            log::warn!(
-                                "Failed to resolve relay candidate {} ({}), trying next",
-                                candidate,
-                                e
-                            );
-                            continue;
+                            log::warn!("Relay candidate {} failed: {}", candidate, e);
+                            Err(e)
                         }
                         Err(_) => {
                             log::warn!(
-                                "DNS lookup timed out for relay candidate {}, trying next",
-                                candidate
+                                "Relay candidate {} timed out after {}ms",
+                                candidate,
+                                candidate_timeout_ms
                             );
-                            continue;
+                            Err(anyhow!("Relay candidate {} timed out", candidate))
                         }
                     }
                 }
-            }
-            match timeout(
-                candidate_timeout_ms,
-                Self::create_relay(
-                    peer,
-                    uuid.to_owned(),
-                    candidate.clone(),
-                    key,
-                    conn_type,
-                    ipv4,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(e)) => {
-                    log::warn!("Relay candidate {} failed: {}", candidate, e);
-                    last_err = Some(e);
-                }
-                Err(_) => {
-                    log::warn!(
-                        "Relay candidate {} timed out after {}ms, trying next",
-                        candidate,
-                        candidate_timeout_ms
-                    );
-                    last_err = Some(anyhow!("Relay candidate {} timed out", candidate));
-                }
-            }
+                .boxed(),
+            );
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("All relay candidates failed")))
+        select_ok(futs).await.map(|(conn, _)| conn)
     }
 
     /// Create a relay connection to the server.

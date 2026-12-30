@@ -68,7 +68,10 @@ class UserModel {
       await bind.mainGetOption(key: 'api-server'),
       await bind.mainGetOption(key: 'custom-rendezvous-server'),
     );
-    if (url.isEmpty) return;
+    if (url.isEmpty) {
+      await updateOtherModels();
+      return;
+    }
     final body = {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
@@ -78,12 +81,14 @@ class UserModel {
       refreshingUser = true;
       final http.Response response;
       try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token'
-            },
-            body: json.encode(body));
+        response = await http
+            .post(Uri.parse('$url/api/currentUser'),
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': 'Bearer $token'
+                },
+                body: json.encode(body))
+            .timeout(const Duration(seconds: 8));
       } catch (e) {
         networkError.value = e.toString();
         rethrow;
@@ -98,6 +103,10 @@ class UserModel {
       }
       if (status == 400) {
         return;
+      }
+      if (status < 200 || status >= 300) {
+        networkErrorFromServer.value = true;
+        throw 'HTTP $status';
       }
       final data = json.decode(decode_http_response(response));
       final error = data['error'];

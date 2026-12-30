@@ -2739,9 +2739,9 @@ impl Connection<'_> {
                     );
                     return false;
                 }
-                Err(e) if attempt == 0 => {
+                Err(e) if e.is_connect() && attempt == 0 => {
                     log::warn!(
-                        "Failed to verify same-account ticket ({}), retrying once",
+                        "Failed to connect for same-account ticket verify ({}), retrying once",
                         e
                     );
                 }
@@ -6757,8 +6757,8 @@ fn same_account_verify_http_client() -> Option<&'static reqwest::Client> {
     CLIENT
         .get_or_init(|| {
             match reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(3))
-                .timeout(std::time::Duration::from_secs(5))
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(3))
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
                 .build()
             {

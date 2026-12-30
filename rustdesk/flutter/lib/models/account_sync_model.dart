@@ -132,6 +132,23 @@ class AccountSyncModel {
   int _gen = 0;
   int _passwordlessSeq = 0;
   bool _clearedEmptyToken = false;
+  DateTime? _lastServiceTokenSyncAt;
+
+  static const Duration _serviceTokenSyncInterval = Duration(minutes: 3);
+
+  Future<void> _syncTokenToService(String token, {bool force = false}) async {
+    if (token.isEmpty) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastServiceTokenSyncAt != null &&
+        now.difference(_lastServiceTokenSyncAt!) < _serviceTokenSyncInterval) {
+      return;
+    }
+    try {
+      await bind.mainSetLocalOption(key: 'access_token', value: token);
+      _lastServiceTokenSyncAt = now;
+    } catch (_) {}
+  }
 
   bool get isLoggedIn => username.value.trim().isNotEmpty;
 
@@ -173,6 +190,7 @@ class AccountSyncModel {
   /// UserModel.reset() 联动入口：只清理本模型自身状态并递增代次，不再回调 UserModel，避免循环调用。
   void onUserModelReset() {
     _gen++;
+    _lastServiceTokenSyncAt = null;
     _passwordlessSeq++;
     username.value = '';
     displayName.value = '';
@@ -216,7 +234,7 @@ class AccountSyncModel {
       } catch (_) {}
     }
     // 非空 token 在每次 restoreSession 幂等回灌一次，经 IPC 推给仅内存保存 token 的服务进程。
-    await bind.mainSetLocalOption(key: 'access_token', value: token);
+    await _syncTokenToService(token, force: true);
     await bind.mainSetLocalOption(key: 'uu-account-token', value: token);
     if (isLoggedIn &&
         gen == _gen &&
@@ -303,6 +321,12 @@ class AccountSyncModel {
           if (ticket.isNotEmpty) return ticket;
           return null;
         }
+        final errBody = _decodeJsonMap(resp);
+        final errMsg = (errBody['error'] ?? '').toString().trim();
+        debugPrint(
+          'AccountSyncModel requestSameAccountTicket rejected: HTTP ${resp.statusCode}'
+          '${errMsg.isNotEmpty ? ' ($errMsg)' : ''}',
+        );
         if (resp.statusCode < 500 || attempt > 0) {
           return null;
         }
@@ -482,6 +506,7 @@ class AccountSyncModel {
     await bind.mainSetLocalOption(key: 'uu-account-token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     _clearedEmptyToken = true;
+    _lastServiceTokenSyncAt = null;
     if (gen != _gen) return;
     final ffi = parent.target;
     if (ffi != null) {
@@ -498,19 +523,19 @@ class AccountSyncModel {
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置自建服务地址';
     if (!_isSessionCurrent(gen, token)) return null;
-    // 定期幂等同步当前 token 到后台服务进程，防止 Windows 服务重启后内存中 token 丢失导致免密失效。
-    try {
-      await bind.mainSetLocalOption(key: 'access_token', value: token);
-    } catch (_) {}
+    // 按节流间隔幂等同步当前 token 到后台服务进程，防止 Windows 服务重启后内存中 token 丢失，同时避免每 20s 轮询频繁写盘/发 IPC。
+    await _syncTokenToService(token);
     syncing.value = true;
     try {
-      final resp = await http.get(
-        Uri.parse('$baseUrl/api/account/devices'),
-        headers: {
-          'Accept': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-      );
+      final resp = await http
+          .get(
+            Uri.parse('$baseUrl/api/account/devices'),
+            headers: {
+              'Accept': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
       if (resp.statusCode == 401) {
         if (_isSessionCurrent(gen, token)) {
           await _clearLocalSession();

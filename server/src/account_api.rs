@@ -264,22 +264,44 @@ fn write_jwt_secret_file_if_missing(path: &std::path::Path, secret: &str) {
             return;
         }
     }
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("api_jwt_secret"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(path) {
-        Ok(mut file) => {
-            if let Err(err) = file.write_all(secret.as_bytes()) {
-                log::warn!("Failed to write {}: {}", path.display(), err);
-            }
+    let write_res = options.open(&tmp_path).and_then(|mut file| {
+        file.write_all(secret.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        log::warn!("Failed to write temp secret file {}: {}", tmp_path.display(), err);
+        return;
+    }
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if !existing.trim().is_empty() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
         }
-        Err(err) => {
-            log::warn!("Failed to persist {}: {}", path.display(), err);
-        }
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        log::warn!("Failed to atomically persist {}: {}", path.display(), err);
     }
 }
 

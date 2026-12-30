@@ -23,6 +23,7 @@ import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -434,8 +435,8 @@ public final class HomeView extends LinearLayout {
         item.badge().setText(style.text());
         item.badge().setTextColor(style.color());
         item.badge().setBackground(shape(style.background(), 8));
-        item.view().setClickable(!offline);
-        item.view().setBackground(offline ? null : touch(Color.TRANSPARENT, 0));
+        item.view().setClickable(true);
+        item.view().setBackground(touch(Color.TRANSPARENT, 0));
         item.arrow().setAlpha(offline ? 0.28f : 1f);
         item.view().setContentDescription(item.description() + "，" + style.description()
                 + (offline ? "，不可连接" : ""));
@@ -521,7 +522,10 @@ public final class HomeView extends LinearLayout {
                 "连接设备 " + (hasName ? deviceName + "，设备 ID " + id : id));
         peerItems.put(id, peerItem);
         item.setOnClickListener(view -> {
-            if (peerStatuses.get(id) == NativeSession.PeerStatus.OFFLINE) return;
+            if (peerStatuses.get(id) == NativeSession.PeerStatus.OFFLINE) {
+                Toast.makeText(getContext(), "设备已离线，无法连接", Toast.LENGTH_SHORT).show();
+                return;
+            }
             actions.connect(id);
         });
         updatePeerStatus(peerStatuses.getOrDefault(id, NativeSession.PeerStatus.UNKNOWN), peerItem);
