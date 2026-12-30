@@ -912,7 +912,7 @@ impl Client {
     /// whose race timeout is tuned for a raw TCP SYN. Long enough for candidate trickle + ICE
     /// checks + DTLS on high-latency links; short enough that UDP-blocked networks settle on
     /// relay without a noticeable wait. The same role RFC 8305 calls a connection attempt delay.
-    const RELAY_FALLBACK_DELAY_MS: u64 = 2500;
+    const RELAY_FALLBACK_DELAY_MS: u64 = 1200;
 
     /// The delay as the user configured it, falling back to `RELAY_FALLBACK_DELAY_MS`. The
     /// settings field holds seconds, which is what a user reasons about; everything here is
@@ -1741,6 +1741,12 @@ impl Client {
                     connect_timeout = punch_time_used * (n as u64);
                 }
             }
+            if !relay_server.is_empty() {
+                const MAX_DIRECT_WITH_RELAY_MS: u64 = 3500;
+                if connect_timeout > MAX_DIRECT_WITH_RELAY_MS {
+                    connect_timeout = MAX_DIRECT_WITH_RELAY_MS;
+                }
+            }
             if connect_timeout < MIN {
                 connect_timeout = MIN;
             }
@@ -2217,7 +2223,8 @@ impl Client {
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
-        const CANDIDATE_TIMEOUT_MS: u64 = 6_000;
+        const GLOBAL_CANDIDATE_TIMEOUT_MS: u64 = 4_000;
+        const NON_GLOBAL_FALLBACK_TIMEOUT_MS: u64 = 1_500;
         const DNS_TIMEOUT_MS: u64 = 2_000;
         let candidates = build_relay_candidates(
             reported_relay,
@@ -2228,11 +2235,19 @@ impl Client {
             bail!("No relay server available");
         }
         let mut last_err: Option<hbb_common::anyhow::Error> = None;
-        for candidate in candidates {
+        let total_candidates = candidates.len();
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            let is_non_global = Self::is_non_global_ip_host(&candidate);
+            let candidate_timeout_ms = if idx + 1 < total_candidates && is_non_global {
+                NON_GLOBAL_FALLBACK_TIMEOUT_MS
+            } else {
+                GLOBAL_CANDIDATE_TIMEOUT_MS
+            };
             log::info!(
-                "Trying relay candidate {} (non_global={})",
+                "Trying relay candidate {} (non_global={}, timeout_ms={})",
                 candidate,
-                Self::is_non_global_ip_host(&candidate)
+                is_non_global,
+                candidate_timeout_ms
             );
             let dial = check_port(&candidate, RELAY_PORT);
             // With SOCKS the proxy resolves names; a local lookup could fail on reachable names.
@@ -2277,7 +2292,7 @@ impl Client {
                 }
             }
             match timeout(
-                CANDIDATE_TIMEOUT_MS,
+                candidate_timeout_ms,
                 Self::create_relay(
                     peer,
                     uuid.to_owned(),
@@ -2298,7 +2313,7 @@ impl Client {
                     log::warn!(
                         "Relay candidate {} timed out after {}ms, trying next",
                         candidate,
-                        CANDIDATE_TIMEOUT_MS
+                        candidate_timeout_ms
                     );
                     last_err = Some(anyhow!("Relay candidate {} timed out", candidate));
                 }

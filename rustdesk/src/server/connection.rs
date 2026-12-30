@@ -2692,10 +2692,12 @@ impl Connection<'_> {
         let access_token = crate::ui_interface::get_account_access_token();
         let access_token = access_token.trim();
         if access_token.is_empty() {
+            log::info!("Same-account passwordless skipped: host account access token is empty");
             return false;
         }
         let api_base = crate::client::resolve_account_api_base();
         if api_base.is_empty() {
+            log::info!("Same-account passwordless skipped: account API base is empty");
             return false;
         }
         let url = format!("{}/api/account/verify-same-account-ticket", api_base);
@@ -2707,34 +2709,50 @@ impl Connection<'_> {
             "target_peer_id": Config::get_id(),
             "requester_peer_id": requester_peer_id.trim(),
         });
-        match client
-            .post(&url)
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<serde_json::Value>().await {
-                    Ok(body) => body
-                        .get("authorized")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    Err(_) => false,
+        for attempt in 0..2 {
+            match client
+                .post(&url)
+                .bearer_auth(access_token)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    return match resp.json::<serde_json::Value>().await {
+                        Ok(body) => body
+                            .get("authorized")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        Err(_) => false,
+                    };
+                }
+                Ok(resp) if resp.status().is_server_error() && attempt == 0 => {
+                    log::warn!(
+                        "Same-account ticket verify got server error {}, retrying once",
+                        resp.status()
+                    );
+                }
+                Ok(resp) => {
+                    log::info!(
+                        "Same-account passwordless ticket rejected with status {}",
+                        resp.status()
+                    );
+                    return false;
+                }
+                Err(e) if attempt == 0 => {
+                    log::warn!(
+                        "Failed to verify same-account ticket ({}), retrying once",
+                        e
+                    );
+                }
+                Err(e) => {
+                    log::warn!("Failed to verify same-account ticket: {}", e);
+                    return false;
                 }
             }
-            Ok(resp) => {
-                log::info!(
-                    "Same-account passwordless ticket rejected with status {}",
-                    resp.status()
-                );
-                false
-            }
-            Err(e) => {
-                log::warn!("Failed to verify same-account ticket: {}", e);
-                false
-            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        false
     }
 
     fn validate_password_plain(&self, password: &str) -> bool {

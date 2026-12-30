@@ -322,11 +322,12 @@ pub fn get_account_access_token() -> String {
         return String::new();
     }
     // Never fall back to the SYSTEM-shared LocalConfig token in installed mode.
+    // Console session IDs can change during lock screen, RDP/mstsc, or wake transitions;
+    // log the mismatch for diagnostics without invalidating same-account ticket verification.
     if !token_matches_session(state.session_id, active_console_session_id()) {
-        log::info!(
-            "Account access token session differs from active console session; rejecting ticket verify"
+        log::debug!(
+            "Account access token session differs from active console session; continuing with synced in-memory token"
         );
-        return String::new();
     }
     state.token.clone()
 }

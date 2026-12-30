@@ -275,34 +275,43 @@ class AccountSyncModel {
     if (myId.isNotEmpty && cleanTarget == myId) return null;
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty || !_isSessionCurrent(gen, token)) return null;
-    try {
-      final resp = await http
-          .post(
-            Uri.parse('$baseUrl/api/account/same-account-ticket'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-            body: jsonEncode({
-              'target_peer_id': cleanTarget,
-              'requester_peer_id': myId,
-            }),
-          )
-          .timeout(const Duration(seconds: 4));
-      if (resp.statusCode == 401) {
-        if (_isSessionCurrent(gen, token)) {
-          await _clearLocalSession();
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final resp = await http
+            .post(
+              Uri.parse('$baseUrl/api/account/same-account-ticket'),
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer $token',
+              },
+              body: jsonEncode({
+                'target_peer_id': cleanTarget,
+                'requester_peer_id': myId,
+              }),
+            )
+            .timeout(const Duration(seconds: 4));
+        if (resp.statusCode == 401) {
+          if (_isSessionCurrent(gen, token)) {
+            await _clearLocalSession();
+          }
+          return null;
         }
-        return null;
+        if (!_isSessionCurrent(gen, token)) return null;
+        if (resp.statusCode >= 200 && resp.statusCode < 300) {
+          final body = _decodeJsonMap(resp);
+          final ticket = (body['ticket'] ?? '').toString().trim();
+          if (ticket.isNotEmpty) return ticket;
+          return null;
+        }
+        if (resp.statusCode < 500 || attempt > 0) {
+          return null;
+        }
+      } catch (e) {
+        debugPrint('AccountSyncModel requestSameAccountTicket attempt ${attempt + 1} failed: $e');
+        if (attempt > 0) return null;
       }
       if (!_isSessionCurrent(gen, token)) return null;
-      if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        final body = _decodeJsonMap(resp);
-        final ticket = (body['ticket'] ?? '').toString().trim();
-        if (ticket.isNotEmpty) return ticket;
-      }
-    } catch (e) {
-      debugPrint('AccountSyncModel requestSameAccountTicket failed: $e');
+      await Future.delayed(const Duration(milliseconds: 300));
     }
     return null;
   }
@@ -489,6 +498,10 @@ class AccountSyncModel {
     final baseUrl = await resolveApiBaseUrl();
     if (baseUrl.isEmpty) return '未配置自建服务地址';
     if (!_isSessionCurrent(gen, token)) return null;
+    // 定期幂等同步当前 token 到后台服务进程，防止 Windows 服务重启后内存中 token 丢失导致免密失效。
+    try {
+      await bind.mainSetLocalOption(key: 'access_token', value: token);
+    } catch (_) {}
     syncing.value = true;
     try {
       final resp = await http.get(

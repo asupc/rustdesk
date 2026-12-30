@@ -9,6 +9,7 @@ import 'package:get/get.dart';
 
 import '../common.dart';
 import '../utils/http_service.dart' as http;
+import 'account_sync_model.dart';
 import 'model.dart';
 import 'platform_model.dart';
 
@@ -63,7 +64,11 @@ class UserModel {
       return;
     }
     _updateLocalUserInfo();
-    final url = await bind.mainGetApiServer();
+    final url = resolveUuAccountApiBase(
+      await bind.mainGetOption(key: 'api-server'),
+      await bind.mainGetOption(key: 'custom-rendezvous-server'),
+    );
+    if (url.isEmpty) return;
     final body = {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
@@ -85,10 +90,13 @@ class UserModel {
       }
       refreshingUser = false;
       final status = response.statusCode;
-      if (status == 401 || status == 400) {
+      if (status == 401) {
         if (bind.mainGetLocalOption(key: 'access_token') == token) {
-          reset(resetOther: status == 401);
+          reset(resetOther: true);
         }
+        return;
+      }
+      if (status == 400) {
         return;
       }
       final data = json.decode(decode_http_response(response));

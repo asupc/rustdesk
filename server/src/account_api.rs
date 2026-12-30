@@ -23,7 +23,7 @@ use tower_http::cors::CorsLayer;
 const DEFAULT_REG_TIMEOUT_MS: i64 = 30_000;
 const API_JWT_SECRET_CONFIG_KEY: &str = "api_jwt_secret";
 const API_JWT_SECRET_FILE: &str = "./api_jwt_secret";
-const SAME_ACCOUNT_TICKET_TTL_SECS: i64 = 60;
+const SAME_ACCOUNT_TICKET_TTL_SECS: i64 = 120;
 const CONSUMED_TICKET_KEEP_MARGIN_SECS: i64 = 60;
 const SAME_ACCOUNT_TICKET_PURPOSE: &str = "same_account_login";
 const MAX_KEYMAP_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -259,8 +259,13 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 
 fn write_jwt_secret_file_if_missing(path: &std::path::Path, secret: &str) {
     use std::io::Write;
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if !existing.trim().is_empty() {
+            return;
+        }
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -272,7 +277,6 @@ fn write_jwt_secret_file_if_missing(path: &std::path::Path, secret: &str) {
                 log::warn!("Failed to write {}: {}", path.display(), err);
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => {
             log::warn!("Failed to persist {}: {}", path.display(), err);
         }
@@ -287,6 +291,7 @@ async fn resolve_jwt_secret(
     if let Some(env_secret) = env_secret {
         let trimmed = env_secret.trim().to_owned();
         if !trimmed.is_empty() {
+            log::info!("Loaded API JWT secret from API_JWT_SECRET environment/argument");
             return trimmed;
         }
     }
@@ -295,6 +300,7 @@ async fn resolve_jwt_secret(
             let trimmed = existing.trim().to_owned();
             if !trimmed.is_empty() {
                 write_jwt_secret_file_if_missing(secret_path, &trimmed);
+                log::info!("Loaded persisted API JWT secret from database");
                 return trimmed;
             }
         }
@@ -306,6 +312,7 @@ async fn resolve_jwt_secret(
     if let Ok(existing) = std::fs::read_to_string(secret_path) {
         let trimmed = existing.trim().to_owned();
         if !trimmed.is_empty() {
+            log::info!("Loaded API JWT secret from {}, migrating to database", secret_path.display());
             match db
                 .set_server_config_if_absent(API_JWT_SECRET_CONFIG_KEY, &trimmed)
                 .await
@@ -336,6 +343,7 @@ async fn resolve_jwt_secret(
         }
     };
     write_jwt_secret_file_if_missing(secret_path, &resolved);
+    log::info!("Generated and persisted new API JWT secret to database and {}", secret_path.display());
     resolved
 }
 
@@ -1181,7 +1189,7 @@ async fn handle_verify_same_account_ticket(
         return json_error(StatusCode::BAD_REQUEST, "参数不完整");
     }
     let mut validation = Validation::new(Algorithm::HS256);
-    validation.leeway = 0;
+    validation.leeway = 10;
     let decoded = match decode::<SameAccountTicketClaims>(
         payload.ticket.trim(),
         &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
