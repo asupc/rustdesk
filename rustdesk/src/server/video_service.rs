@@ -604,14 +604,35 @@ fn get_capturer(
 }
 
 #[cfg(any(windows, test))]
+fn should_nudge_dxgi_redraw_on_would_block(
+    first_dxgi_frame: bool,
+    is_gdi: bool,
+    already_nudged: bool,
+    would_block_count: u32,
+) -> bool {
+    first_dxgi_frame && !is_gdi && !already_nudged && would_block_count >= 2
+}
+
+#[cfg(any(windows, test))]
 fn should_try_gdi_on_would_block(
     first_dxgi_frame: bool,
     is_gdi: bool,
-    is_headless: bool,
     would_block_count: u32,
 ) -> bool {
-    // A static desktop produces WouldBlock on every poll; only stalls before the first frame may fall back to GDI.
-    first_dxgi_frame && !is_gdi && !is_headless && would_block_count > 3
+    // A static desktop (physical or persistent headless virtual display across
+    // reconnects) produces WouldBlock on every DXGI poll until something redraws.
+    // Only stalls before the first frame may fall back to GDI.
+    first_dxgi_frame && !is_gdi && would_block_count > 3
+}
+
+#[cfg(windows)]
+fn nudge_static_desktop_redraw() {
+    unsafe {
+        // Ask the active desktop to repaint without erasing backgrounds so DXGI
+        // can capture a fresh frame on a static/headless desktop without waking a
+        // closed-lid panel or needlessly disabling VRAM encoding.
+        winapi::um::winuser::InvalidateRect(std::ptr::null_mut(), std::ptr::null(), 0);
+    }
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
@@ -746,6 +767,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut first_dxgi_frame = true;
     #[cfg(windows)]
     let mut dxgi_would_block_count = 0u32;
+    #[cfg(windows)]
+    let mut dxgi_redraw_nudged = false;
     #[cfg(windows)]
     let mut last_gdi_fallback_attempt: Option<Instant> = None;
     #[cfg(windows)]
@@ -955,6 +978,11 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
+                // A static desktop may never encode another frame, so checking only while
+                // encoding can leave a new connection waiting indefinitely for its keyframe.
+                if !first_frame {
+                    admit_video_subscribers(&sp, first_frame)?;
+                }
                 #[cfg(windows)]
                 if dxgi_recovery_started
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
@@ -976,22 +1004,33 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                         }
                     }
-                    if first_dxgi_frame && !c.is_gdi() && !c.is_headless {
+                    if first_dxgi_frame && !c.is_gdi() {
                         dxgi_would_block_count = dxgi_would_block_count.saturating_add(1);
+                        if should_nudge_dxgi_redraw_on_would_block(
+                            first_dxgi_frame,
+                            c.is_gdi(),
+                            dxgi_redraw_nudged,
+                            dxgi_would_block_count,
+                        ) {
+                            dxgi_redraw_nudged = true;
+                            nudge_static_desktop_redraw();
+                        }
                         let cooldown_ok = last_gdi_fallback_attempt
                             .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
                         if cooldown_ok
                             && should_try_gdi_on_would_block(
                                 first_dxgi_frame,
                                 c.is_gdi(),
-                                c.is_headless,
                                 dxgi_would_block_count,
                             )
                         {
                             dxgi_would_block_count = 0;
                             c.set_gdi();
                             if c.is_gdi() {
-                                log::info!("No image, fall back to gdi");
+                                log::info!(
+                                    "No image, fall back to gdi (headless={})",
+                                    c.is_headless
+                                );
                             } else {
                                 last_gdi_fallback_attempt = Some(Instant::now());
                                 hbb_common::throttled_log!(
@@ -1382,6 +1421,18 @@ fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
     !cfg!(target_os = "macos") || unfed || warmed_up || latency_free
 }
 
+fn admit_video_subscribers(sp: &GenericService, first_frame: bool) -> ResultType<()> {
+    sp.snapshot(|_| {
+        // Even if all previous viewers have disconnected, an encoder that has already
+        // consumed a frame may send a delta frame. Restart it for the new subscribers.
+        if !first_frame {
+            log::info!("switch due to new subscriber");
+            bail!("SWITCH");
+        }
+        Ok(())
+    })
+}
+
 #[inline]
 fn handle_one_frame(
     display: usize,
@@ -1396,14 +1447,7 @@ fn handle_one_frame(
     width: usize,
     height: usize,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
-    sp.snapshot(|sps| {
-        // so that new sub and old sub share the same encoder after switch
-        if sps.has_subscribes() {
-            log::info!("switch due to new subscriber");
-            bail!("SWITCH");
-        }
-        Ok(())
-    })?;
+    admit_video_subscribers(sp, *first_frame)?;
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
@@ -1689,18 +1733,43 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::{
-        frame_channel, notify_video_frame_fetched, refresh_allowed, should_try_gdi_on_would_block,
-        Arc, HashSet, Mutex, VideoFrameController, FRAME_FETCHED_NOTIFIERS,
+        admit_video_subscribers, frame_channel, notify_video_frame_fetched, refresh_allowed,
+        should_nudge_dxgi_redraw_on_would_block, should_try_gdi_on_would_block, Arc, ConnInner,
+        GenericService, HashSet, Mutex, Service, VideoFrameController, FRAME_FETCHED_NOTIFIERS,
     };
 
     #[test]
-    fn would_block_switches_to_gdi_only_before_first_frame() {
-        assert!(!should_try_gdi_on_would_block(true, false, false, 3));
-        assert!(should_try_gdi_on_would_block(true, false, false, 4));
+    fn reconnect_on_static_desktop_restarts_encoder_without_another_frame() {
+        let service = GenericService::new("reconnect-video".to_owned(), true);
+        service.on_subscribe(ConnInner::new(1, None, None));
+        assert!(admit_video_subscribers(&service, true).is_ok());
+        assert!(admit_video_subscribers(&service, false).is_ok());
+
+        // The next connection arrives before the capture loop notices that the old one left.
+        service.on_unsubscribe(1);
+        service.on_subscribe(ConnInner::new(2, None, None));
+        let result = admit_video_subscribers(&service, false);
+        assert_eq!(
+            result.err().map(|err| err.to_string()).as_deref(),
+            Some("SWITCH")
+        );
+        assert!(admit_video_subscribers(&service, true).is_ok());
+        assert!(admit_video_subscribers(&service, false).is_ok());
+    }
+
+    #[test]
+    fn would_block_nudges_redraw_then_switches_to_gdi_only_before_first_frame() {
+        assert!(!should_nudge_dxgi_redraw_on_would_block(true, false, false, 1));
+        assert!(should_nudge_dxgi_redraw_on_would_block(true, false, false, 2));
+        assert!(!should_nudge_dxgi_redraw_on_would_block(true, false, true, 2));
+        assert!(!should_nudge_dxgi_redraw_on_would_block(false, false, false, 2));
+        assert!(!should_nudge_dxgi_redraw_on_would_block(true, true, false, 2));
+
+        assert!(!should_try_gdi_on_would_block(true, false, 3));
+        assert!(should_try_gdi_on_would_block(true, false, 4));
         // A static screen after the first frame keeps DXGI + static_refresh.
-        assert!(!should_try_gdi_on_would_block(false, false, false, u32::MAX));
-        assert!(!should_try_gdi_on_would_block(true, false, true, 100));
-        assert!(!should_try_gdi_on_would_block(true, true, false, 100));
+        assert!(!should_try_gdi_on_would_block(false, false, u32::MAX));
+        assert!(!should_try_gdi_on_would_block(true, true, 100));
     }
 
     #[test]

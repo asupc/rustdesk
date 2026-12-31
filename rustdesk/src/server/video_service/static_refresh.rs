@@ -1,6 +1,6 @@
-use super::{GenericService, VideoFrameController, VideoSource};
+use super::{admit_video_subscribers, GenericService, VideoFrameController, VideoSource};
 use base::message_proto::Message;
-use hbb_common::{bail, ResultType};
+use hbb_common::ResultType;
 use scrap::{
     codec::{Encoder, EncoderCfg, BR_BALANCED, BR_BEST, BR_SPEED},
     record::Recorder,
@@ -229,12 +229,7 @@ impl<'a> StaticRefresh<'a> {
         #[cfg(all(windows, feature = "vram"))]
         let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
-            self.sp.snapshot(|sps| {
-                if sps.has_subscribes() {
-                    bail!("SWITCH");
-                }
-                Ok(())
-            })?;
+            admit_video_subscribers(&self.sp, false)?;
 
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
