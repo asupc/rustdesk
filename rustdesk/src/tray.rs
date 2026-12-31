@@ -75,17 +75,9 @@ fn make_tray() -> hbb_common::ResultType<()> {
     #[cfg(target_os = "macos")]
     let is_service_mode = crate::platform::is_installed_daemon(false);
 
-    let quit_i = if is_service_mode {
-        None
-    } else {
-        Some(MenuItem::new(translate("Quit".to_owned()), true, None))
-    };
+    let quit_i = MenuItem::new(translate("Quit".to_owned()), true, None);
     let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
-    if let Some(quit_i) = &quit_i {
-        tray_menu.append_items(&[&open_i, quit_i]).ok();
-    } else {
-        tray_menu.append_items(&[&open_i]).ok();
-    }
+    tray_menu.append_items(&[&open_i, &quit_i]).ok();
     let tooltip = |count: usize| {
         if count == 0 {
             format!(
@@ -199,22 +191,31 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         if let Ok(event) = menu_channel.try_recv() {
-            if let Some(quit_i) = &quit_i {
-                if event.id == quit_i.id() {
-                    #[cfg(windows)]
-                    {
-                        // Hide first: ControlFlow::Exit ends the process without running
-                        // the tray icon destructor.
-                        let _ = _tray_icon
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .map(|t| t.set_visible(false));
-                        quit_portable_from_tray();
+            if event.id == quit_i.id() {
+                // Hide first: `uninstall_service()` or ControlFlow::Exit ends this process
+                // without running the tray icon destructor.
+                #[cfg(windows)]
+                let _ = _tray_icon
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .map(|t| t.set_visible(false));
+                if is_service_mode {
+                    if !crate::platform::uninstall_service(false, false) {
+                        *control_flow = ControlFlow::Exit;
                     }
+                    // Still alive, so stopping the service failed or was cancelled
+                    // in the UAC prompt. Show the icon again.
+                    #[cfg(windows)]
+                    let _ = _tray_icon
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|t| t.set_visible(true));
+                } else {
+                    #[cfg(windows)]
+                    quit_portable_from_tray();
                     *control_flow = ControlFlow::Exit;
-                } else if event.id == open_i.id() {
-                    open_func();
                 }
             } else if event.id == open_i.id() {
                 open_func();
