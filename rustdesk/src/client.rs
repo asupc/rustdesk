@@ -184,6 +184,86 @@ fn local_ip_addrs() -> Vec<IpAddr> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RelayFallbackMeta {
+    candidate: String,
+    fallbacks: Vec<String>,
+    uuid: String,
+    ipv4: bool,
+}
+
+struct RelayStream {
+    stream: Stream,
+    meta: RelayFallbackMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalSubnet {
+    pub(crate) addr: IpAddr,
+    pub(crate) prefix_len: u8,
+}
+
+fn local_ip_subnets() -> Vec<LocalSubnet> {
+    #[cfg(target_os = "ios")]
+    return Vec::new();
+    #[cfg(not(target_os = "ios"))]
+    {
+        let mut subnets = Vec::new();
+        for iface in default_net::get_interfaces() {
+            for v4 in &iface.ipv4 {
+                if v4.addr.is_loopback()
+                    || v4.addr.is_unspecified()
+                    || v4.addr.is_link_local()
+                    || v4.prefix_len < 8
+                    || v4.prefix_len >= 32
+                {
+                    continue;
+                }
+                subnets.push(LocalSubnet {
+                    addr: IpAddr::V4(v4.addr),
+                    prefix_len: v4.prefix_len,
+                });
+            }
+            for v6 in &iface.ipv6 {
+                let segs = v6.addr.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                if v6.addr.is_loopback()
+                    || v6.addr.is_unspecified()
+                    || is_link_local
+                    || v6.prefix_len < 16
+                    || v6.prefix_len >= 128
+                {
+                    continue;
+                }
+                subnets.push(LocalSubnet {
+                    addr: IpAddr::V6(v6.addr),
+                    prefix_len: v6.prefix_len,
+                });
+            }
+        }
+        subnets
+    }
+}
+
+pub(crate) fn ip_in_local_subnets(ip: IpAddr, subnets: &[LocalSubnet]) -> bool {
+    let ip = normalize_ip(ip);
+    subnets.iter().any(|subnet| match (ip, normalize_ip(subnet.addr)) {
+        (IpAddr::V4(target), IpAddr::V4(net)) if (8..32).contains(&subnet.prefix_len) => {
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(subnet.prefix_len))
+                .unwrap_or(0);
+            (u32::from(target) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(target), IpAddr::V6(net)) if (16..128).contains(&subnet.prefix_len) => {
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(subnet.prefix_len))
+                .unwrap_or(0);
+            (u128::from(target) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    })
+}
+
 pub(crate) fn is_cgnat_ipv4(v4: &std::net::Ipv4Addr) -> bool {
     let octets = v4.octets();
     octets[0] == 100 && (octets[1] & 0xc0) == 64
@@ -213,6 +293,56 @@ pub(crate) fn build_relay_candidates(
         push_candidate(&derived);
     }
     candidates
+}
+
+pub(crate) fn prioritize_relay_candidates(
+    candidates: Vec<String>,
+    local_subnets: &[LocalSubnet],
+) -> Vec<String> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    // Keep same-subnet non-global relays first for low-latency LAN traffic,
+    // promote global relays ahead of off-subnet private/CGNAT IPs (which are
+    // unreachable on WAN and frequently fake-accepted by TUN proxies), and
+    // retain off-subnet non-global IPs last as a routed-intranet fallback.
+    let mut local_lan = Vec::new();
+    let mut global = Vec::new();
+    let mut off_subnet_private = Vec::new();
+    for candidate in candidates {
+        match Client::extract_host_from_addr(&candidate).parse::<IpAddr>() {
+            Ok(ip) if Client::is_non_global_ip(ip) => {
+                if !local_subnets.is_empty() && ip_in_local_subnets(ip, local_subnets) {
+                    local_lan.push(candidate);
+                } else {
+                    off_subnet_private.push(candidate);
+                }
+            }
+            _ => global.push(candidate),
+        }
+    }
+    local_lan.extend(global);
+    local_lan.extend(off_subnet_private);
+    local_lan
+}
+
+pub(crate) fn partition_relay_waves(candidates: Vec<String>) -> (Vec<String>, Vec<String>) {
+    if candidates.is_empty() || Client::is_non_global_ip_host(&candidates[0]) {
+        return (candidates, Vec::new());
+    }
+    // When a global relay leads, never stagger-race trailing off-subnet private IPs
+    // against it: a local TUN proxy can fake-accept the private IP in ~1ms and hijack
+    // the connection while the global relay is still completing its TCP handshake.
+    let mut primary = Vec::new();
+    let mut deferred_non_global = Vec::new();
+    for candidate in candidates {
+        if Client::is_non_global_ip_host(&candidate) {
+            deferred_non_global.push(candidate);
+        } else {
+            primary.push(candidate);
+        }
+    }
+    (primary, deferred_non_global)
 }
 
 fn parse_numeric_port(s: &str) -> Option<u32> {
@@ -1340,7 +1470,18 @@ impl Client {
                         );
                         start = Instant::now();
                         let configured_relay = Config::get_option("relay-server");
-                        let mut connect_futures = Vec::new();
+                        let mut connect_futures: Vec<
+                            BoxFuture<
+                                '_,
+                                ResultType<(
+                                    Stream,
+                                    Option<KcpStream>,
+                                    &'static str,
+                                    bool,
+                                    Option<RelayFallbackMeta>,
+                                )>,
+                            >,
+                        > = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
@@ -1349,7 +1490,7 @@ impl Client {
                                         async move {
                                             let (conn, kcp, typ) =
                                                 udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
-                                            Ok((conn, kcp, typ, true))
+                                            Ok((conn, kcp, typ, true, None))
                                         }
                                         .boxed(),
                                     );
@@ -1421,12 +1562,13 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
+                                let relay = fut.await?;
                                 Ok((
-                                    conn,
+                                    relay.stream,
                                     None,
                                     if use_ws() { "WebSocket" } else { "Relay" },
                                     false,
+                                    Some(relay.meta),
                                 ))
                             }
                             .boxed(),
@@ -1447,7 +1589,7 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
-                                Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                                Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed, None))
                             }
                             .boxed();
                             if interface.is_policy_relay() {
@@ -1479,63 +1621,77 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        let (mut conn, kcp, mut typ, mut direct, relay_meta) = race_result?;
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
-                        let pk = match Self::secure_connection(
-                            &peer,
-                            signed_id_pk.clone(),
-                            &key,
-                            &mut conn,
-                        )
-                        .await
-                        {
-                            Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
-                                // WebRTC won the race but identity/DTLS binding failed. Fall back
-                                // to a freshly-coordinated relay (request_relay negotiates a new
-                                // uuid, immune to the raced create_relay having consumed the
-                                // original pairing) so a bad WebRTC handshake does not kill the
-                                // whole session when relay is available.
-                                log::warn!(
-                                    "WebRTC secure handshake failed ({}), falling back to relay",
-                                    e
-                                );
-                                drop(webrtc_guard.take());
-                                let mut relay_conn = Self::request_relay(
-                                    &peer,
-                                    relay_server_rr,
-                                    &rendezvous_server,
-                                    !signed_id_pk.is_empty(),
-                                    &key,
-                                    &token,
-                                    conn_type,
-                                    &interface.get_switch_code(),
-                                )
-                                .await
-                                .map_err(|relay_e| {
-                                    anyhow!(
-                                        "WebRTC secure failed ({}); relay fallback also failed: {}",
-                                        e,
-                                        relay_e
+                        let pk = if let Some(meta) = relay_meta {
+                            let (secured_conn, pk) = Self::secure_relay_stream(
+                                &peer,
+                                signed_id_pk.clone(),
+                                &key,
+                                conn_type,
+                                RelayStream { stream: conn, meta },
+                            )
+                            .await?;
+                            conn = secured_conn;
+                            pk
+                        } else {
+                            match Self::secure_connection(
+                                &peer,
+                                signed_id_pk.clone(),
+                                &key,
+                                &mut conn,
+                            )
+                            .await
+                            {
+                                Ok(pk) => pk,
+                                Err(e) if typ == "WebRTC" => {
+                                    // WebRTC won the race but identity/DTLS binding failed. Fall back
+                                    // to a freshly-coordinated relay (request_relay negotiates a new
+                                    // uuid, immune to the raced create_relay having consumed the
+                                    // original pairing) so a bad WebRTC handshake does not kill the
+                                    // whole session when relay is available.
+                                    log::warn!(
+                                        "WebRTC secure handshake failed ({}), falling back to relay",
+                                        e
+                                    );
+                                    drop(webrtc_guard.take());
+                                    let relay_conn = Self::request_relay(
+                                        &peer,
+                                        relay_server_rr,
+                                        &rendezvous_server,
+                                        !signed_id_pk.is_empty(),
+                                        &key,
+                                        &token,
+                                        conn_type,
+                                        &interface.get_switch_code(),
                                     )
-                                })?;
-                                let pk = Self::secure_connection(
-                                    &peer,
-                                    signed_id_pk,
-                                    &key,
-                                    &mut relay_conn,
-                                )
-                                .await?;
-                                conn = relay_conn;
-                                typ = if use_ws() { "WebSocket" } else { "Relay" };
-                                // The transport is now a relay: the WebRTC win it replaced must
-                                // not carry its direct flag into the return, or the relay is
-                                // reported P2P and the outer race treats it as one.
-                                direct = false;
-                                pk
+                                    .await
+                                    .map_err(|relay_e| {
+                                        anyhow!(
+                                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                                            e,
+                                            relay_e
+                                        )
+                                    })?;
+                                    let (secured_conn, pk) = Self::secure_relay_stream(
+                                        &peer,
+                                        signed_id_pk,
+                                        &key,
+                                        conn_type,
+                                        relay_conn,
+                                    )
+                                    .await?;
+                                    conn = secured_conn;
+                                    typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                    // The transport is now a relay: the WebRTC win it replaced must
+                                    // not carry its direct flag into the return, or the relay is
+                                    // reported P2P and the outer race treats it as one.
+                                    direct = false;
+                                    pk
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         };
                         // `direct` came from the winning future, which resolved it while the pc was
                         // definitely alive — the race needed it to pick a winner at all.
@@ -1840,10 +1996,11 @@ impl Client {
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
+        let mut relay_meta = None;
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
-                conn = Self::request_relay(
+                match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
                     rendezvous_server,
@@ -1853,11 +2010,17 @@ impl Client {
                     conn_type,
                     &switch_code,
                 )
-                .await;
-                if let Err(e) = conn {
-                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                    interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
+                .await
+                {
+                    Ok(relay) => {
+                        conn = Ok(relay.stream);
+                        relay_meta = Some(relay.meta);
+                    }
+                    Err(e) => {
+                        // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                        interface.update_direct(Some(false));
+                        bail!("Failed to connect via relay server: {}", e);
+                    }
                 }
                 typ = "Relay";
                 direct = false;
@@ -1871,59 +2034,86 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
-        let pk: Option<Vec<u8>> = match res {
-            Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
-                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
-                // coordinated relay instead of failing the whole attempt. The guard is dropped
-                // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
-                drop(webrtc_guard.take());
-                match Self::request_relay(
-                    peer_id,
-                    relay_server.to_owned(),
-                    rendezvous_server,
-                    !signed_id_pk.is_empty(),
-                    key,
-                    token,
-                    conn_type,
-                    &interface.get_switch_code(),
-                )
-                .await
-                {
-                    Ok(mut relay_conn) => {
-                        match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
-                            .await
-                        {
-                            Ok(pk) => {
-                                conn = relay_conn;
-                                typ = "Relay";
-                                direct = false;
-                                pk
-                            }
-                            Err(e) => {
-                                interface.update_direct(Some(false));
-                                bail!(e);
-                            }
-                        }
-                    }
-                    Err(relay_e) => {
-                        interface.update_direct(Some(direct));
-                        bail!(
-                            "WebRTC secure failed ({}); relay fallback also failed: {}",
-                            e,
-                            relay_e
-                        );
-                    }
+        let pk: Option<Vec<u8>> = if let Some(meta) = relay_meta {
+            match Self::secure_relay_stream(
+                peer_id,
+                signed_id_pk,
+                key,
+                conn_type,
+                RelayStream { stream: conn, meta },
+            )
+            .await
+            {
+                Ok((secured_conn, pk)) => {
+                    conn = secured_conn;
+                    pk
+                }
+                Err(e) => {
+                    interface.update_direct(Some(direct));
+                    bail!(e);
                 }
             }
-            Err(e) => {
-                // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                interface.update_direct(Some(direct));
-                // webrtc_guard is still armed here, so a WebRTC winner whose secure handshake
-                // failed is closed by the guard's drop as we bail (no explicit close needed).
-                bail!(e);
+        } else {
+            let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+            match res {
+                Ok(pk) => pk,
+                Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+                    // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
+                    // coordinated relay instead of failing the whole attempt. The guard is dropped
+                    // first so the bad pc is closed promptly.
+                    log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
+                    drop(webrtc_guard.take());
+                    match Self::request_relay(
+                        peer_id,
+                        relay_server.to_owned(),
+                        rendezvous_server,
+                        !signed_id_pk.is_empty(),
+                        key,
+                        token,
+                        conn_type,
+                        &interface.get_switch_code(),
+                    )
+                    .await
+                    {
+                        Ok(relay_conn) => {
+                            match Self::secure_relay_stream(
+                                peer_id,
+                                signed_id_pk,
+                                key,
+                                conn_type,
+                                relay_conn,
+                            )
+                            .await
+                            {
+                                Ok((secured_conn, pk)) => {
+                                    conn = secured_conn;
+                                    typ = "Relay";
+                                    direct = false;
+                                    pk
+                                }
+                                Err(e) => {
+                                    interface.update_direct(Some(false));
+                                    bail!(e);
+                                }
+                            }
+                        }
+                        Err(relay_e) => {
+                            interface.update_direct(Some(direct));
+                            bail!(
+                                "WebRTC secure failed ({}); relay fallback also failed: {}",
+                                e,
+                                relay_e
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                    interface.update_direct(Some(direct));
+                    // webrtc_guard is still armed here, so a WebRTC winner whose secure handshake
+                    // failed is closed by the guard's drop as we bail (no explicit close needed).
+                    bail!(e);
+                }
             }
         };
         if typ == "WebRTC" {
@@ -1948,6 +2138,16 @@ impl Client {
         signed_id_pk: Vec<u8>,
         key: &str,
         conn: &mut Stream,
+    ) -> ResultType<Option<Vec<u8>>> {
+        Self::secure_connection_with_timeout(peer_id, signed_id_pk, key, conn, READ_TIMEOUT).await
+    }
+
+    async fn secure_connection_with_timeout(
+        peer_id: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn: &mut Stream,
+        read_timeout_ms: u64,
     ) -> ResultType<Option<Vec<u8>>> {
         let rs_pk = get_rs_pk(if key.is_empty() {
             config::RS_PUB_KEY
@@ -1990,7 +2190,7 @@ impl Client {
                 return Ok(option_pk);
             }
         };
-        match timeout(READ_TIMEOUT, conn.next()).await? {
+        match timeout(read_timeout_ms, conn.next()).await? {
             Some(res) => {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
@@ -2087,7 +2287,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-    ) -> ResultType<Stream> {
+    ) -> ResultType<RelayStream> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -2213,6 +2413,71 @@ impl Client {
             .unwrap_or(false)
     }
 
+    async fn secure_relay_stream(
+        peer_id: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn_type: ConnType,
+        mut relay: RelayStream,
+    ) -> ResultType<(Stream, Option<Vec<u8>>)> {
+        const NON_GLOBAL_RELAY_HANDSHAKE_TIMEOUT_MS: u64 = 2_500;
+        let has_fallback =
+            Self::is_non_global_ip_host(&relay.meta.candidate) && !relay.meta.fallbacks.is_empty();
+        let initial_timeout = if has_fallback {
+            NON_GLOBAL_RELAY_HANDSHAKE_TIMEOUT_MS
+        } else {
+            READ_TIMEOUT
+        };
+        match Self::secure_connection_with_timeout(
+            peer_id,
+            signed_id_pk.clone(),
+            key,
+            &mut relay.stream,
+            initial_timeout,
+        )
+        .await
+        {
+            Ok(pk) => Ok((relay.stream, pk)),
+            Err(err) if has_fallback => {
+                log::warn!(
+                    "Non-global relay candidate {} failed secure handshake ({}), falling back to {:?}",
+                    relay.meta.candidate,
+                    err,
+                    relay.meta.fallbacks
+                );
+                drop(relay.stream);
+                let mut fallback = Self::dial_relay_candidates(
+                    peer_id,
+                    &relay.meta.uuid,
+                    relay.meta.fallbacks.clone(),
+                    key,
+                    conn_type,
+                    relay.meta.ipv4,
+                )
+                .await
+                .map_err(|fb_err| {
+                    anyhow!(
+                        "Relay candidate {} handshake failed ({}); fallback {:?} failed: {}",
+                        relay.meta.candidate,
+                        err,
+                        relay.meta.fallbacks,
+                        fb_err
+                    )
+                })?;
+                let pk = Self::secure_connection_with_timeout(
+                    peer_id,
+                    signed_id_pk,
+                    key,
+                    &mut fallback.stream,
+                    READ_TIMEOUT,
+                )
+                .await?;
+                Ok((fallback.stream, pk))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn create_relay_with_fallback(
         peer: &str,
         uuid: &str,
@@ -2222,21 +2487,60 @@ impl Client {
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
-    ) -> ResultType<Stream> {
+    ) -> ResultType<RelayStream> {
+        let local_subnets = local_ip_subnets();
+        let candidates = prioritize_relay_candidates(
+            build_relay_candidates(reported_relay, configured_relay, rendezvous_server),
+            &local_subnets,
+        );
+        Self::dial_relay_candidates(peer, uuid, candidates, key, conn_type, ipv4).await
+    }
+
+    async fn dial_relay_candidates(
+        peer: &str,
+        uuid: &str,
+        candidates: Vec<String>,
+        key: &str,
+        conn_type: ConnType,
+        ipv4: bool,
+    ) -> ResultType<RelayStream> {
+        if candidates.is_empty() {
+            bail!("No relay server available");
+        }
+        let (primary_wave, deferred_wave) = partition_relay_waves(candidates);
+        match Self::race_relay_wave(peer, uuid, primary_wave, key, conn_type, ipv4).await {
+            Ok(relay) => Ok(relay),
+            Err(primary_err) if !deferred_wave.is_empty() => {
+                log::warn!(
+                    "Primary relay candidates failed ({}), trying deferred candidates {:?}",
+                    primary_err,
+                    deferred_wave
+                );
+                Self::race_relay_wave(peer, uuid, deferred_wave, key, conn_type, ipv4).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn race_relay_wave(
+        peer: &str,
+        uuid: &str,
+        candidates: Vec<String>,
+        key: &str,
+        conn_type: ConnType,
+        ipv4: bool,
+    ) -> ResultType<RelayStream> {
         const GLOBAL_CANDIDATE_TIMEOUT_MS: u64 = 4_000;
         const NON_GLOBAL_FALLBACK_TIMEOUT_MS: u64 = 1_500;
         const DNS_TIMEOUT_MS: u64 = 2_000;
         const STAGGER_STEP_MS: u64 = 250;
-        let candidates = build_relay_candidates(
-            reported_relay,
-            configured_relay,
-            rendezvous_server,
-        );
         if candidates.is_empty() {
             bail!("No relay server available");
         }
         let total_candidates = candidates.len();
-        let mut futs: Vec<BoxFuture<'_, ResultType<Stream>>> = Vec::with_capacity(total_candidates);
+        let candidates_snapshot = candidates.clone();
+        let mut futs: Vec<BoxFuture<'_, ResultType<(Stream, usize)>>> =
+            Vec::with_capacity(total_candidates);
         for (idx, candidate) in candidates.into_iter().enumerate() {
             let is_non_global = Self::is_non_global_ip_host(&candidate);
             let candidate_timeout_ms = if idx + 1 < total_candidates && is_non_global {
@@ -2317,7 +2621,7 @@ impl Client {
                     )
                     .await
                     {
-                        Ok(Ok(conn)) => Ok(conn),
+                        Ok(Ok(conn)) => Ok((conn, idx)),
                         Ok(Err(e)) => {
                             log::warn!("Relay candidate {} failed: {}", candidate, e);
                             Err(e)
@@ -2335,7 +2639,29 @@ impl Client {
                 .boxed(),
             );
         }
-        select_ok(futs).await.map(|(conn, _)| conn)
+        let ((stream, winner_idx), _) = select_ok(futs).await?;
+        let winner = candidates_snapshot[winner_idx].clone();
+        let fallbacks = if Self::is_non_global_ip_host(&winner) {
+            candidates_snapshot
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, candidate)| {
+                    *idx != winner_idx && !Self::is_non_global_ip_host(candidate)
+                })
+                .map(|(_, candidate)| candidate)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(RelayStream {
+            stream,
+            meta: RelayFallbackMeta {
+                candidate: winner,
+                fallbacks,
+                uuid: uuid.to_owned(),
+                ipv4,
+            },
+        })
     }
 
     /// Create a relay connection to the server.
@@ -6636,6 +6962,71 @@ mod uu_client_tests {
         assert!(Client::is_non_global_ip("100.64.10.1".parse().unwrap()));
         assert!(Client::is_non_global_ip_host("100.100.1.1:21117"));
         assert!(!Client::is_non_global_ip_host("100.128.1.1:21117"));
+    }
+
+    #[test]
+    fn relay_candidates_prioritize_global_over_off_subnet_private_and_keep_same_lan() {
+        let wan_and_tun = vec![
+            LocalSubnet {
+                addr: "10.17.105.53".parse().unwrap(),
+                prefix_len: 24,
+            },
+            LocalSubnet {
+                addr: "172.18.0.1".parse().unwrap(),
+                prefix_len: 30,
+            },
+        ];
+        assert!(ip_in_local_subnets("10.17.105.99".parse().unwrap(), &wan_and_tun));
+        assert!(!ip_in_local_subnets("192.168.1.71".parse().unwrap(), &wan_and_tun));
+        assert!(!ip_in_local_subnets(
+            "192.168.1.71".parse().unwrap(),
+            &[LocalSubnet {
+                addr: "0.0.0.0".parse().unwrap(),
+                prefix_len: 0,
+            }]
+        ));
+
+        let raw = build_relay_candidates(
+            "192.168.1.71",
+            "rustdesk.678120.cn",
+            "rustdesk.678120.cn:21116",
+        );
+        // Off-subnet LAN IP is demoted behind public relay so TUN proxies cannot hijack it.
+        let off_subnet = prioritize_relay_candidates(raw.clone(), &wan_and_tun);
+        assert_eq!(off_subnet, vec!["rustdesk.678120.cn", "192.168.1.71"]);
+        // Deferred non-global candidate is separated into wave 2 so it never races wave 1.
+        assert_eq!(
+            partition_relay_waves(off_subnet),
+            (vec!["rustdesk.678120.cn".to_owned()], vec!["192.168.1.71".to_owned()])
+        );
+
+        // Same-subnet LAN IP stays first for direct LAN relay, racing with global fallback.
+        let home_lan = vec![LocalSubnet {
+            addr: "192.168.1.105".parse().unwrap(),
+            prefix_len: 24,
+        }];
+        assert!(ip_in_local_subnets("192.168.1.71".parse().unwrap(), &home_lan));
+        let on_subnet = prioritize_relay_candidates(raw.clone(), &home_lan);
+        assert_eq!(on_subnet, vec!["192.168.1.71", "rustdesk.678120.cn"]);
+        assert_eq!(
+            partition_relay_waves(on_subnet),
+            (
+                vec!["192.168.1.71".to_owned(), "rustdesk.678120.cn".to_owned()],
+                Vec::<String>::new()
+            )
+        );
+
+        // Empty local subnets (e.g. iOS) still prefer global relay over private IP.
+        assert_eq!(
+            prioritize_relay_candidates(raw, &[]),
+            vec!["rustdesk.678120.cn", "192.168.1.71"]
+        );
+
+        // Single private candidate in pure-intranet deployments is preserved untouched.
+        assert_eq!(
+            prioritize_relay_candidates(vec!["192.168.1.71".to_owned()], &wan_and_tun),
+            vec!["192.168.1.71"]
+        );
     }
 
     #[test]
