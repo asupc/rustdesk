@@ -4,7 +4,7 @@
 
 ```powershell
 .\build.cmd apk  # dist\uuRustDesk-release.apk
-.\build.cmd exe  # dist\uuRustDesk-x64.exe
+.\build.cmd exe  # dist\uuRustDesk-x64.msi
 .\build.cmd all  # 依次构建两端，不暂停
 ```
 
@@ -23,4 +23,4 @@
 - 安装 Visual Studio C++ 桌面开发组件和 Windows SDK、Rust MSVC、LLVM、CMake、Git、Python 3（`python3`、`pip3` 均可用）。按 `rustdesk/.github/workflows/flutter-build.yml` 的 Windows x64 配置准备 Flutter SDK 和定制引擎，运行 `flutter doctor -v` 检查。脚本不会覆盖 Flutter SDK。
 - 设置 `VCPKG_ROOT` 指向已引导生成 `vcpkg.exe` 的 vcpkg 目录（版本见上述工作流的 `VCPKG_COMMIT_ID`）。脚本按 `x64-windows-static` 安装依赖。
 - 本快照没有桌面端子模块内容。将与桌面源码匹配的 `hbb_common` 放入 `rustdesk/libs/hbb_common/`，不要直接套用 Android 上游版本。将同一桌面版本的 `rustdesk/.github/workflows/bridge.yml` 产物按原路径解压到 `rustdesk/`，包括 `src/bridge_generated{,.io}.rs` 和 `flutter/lib/generated_bridge{,.freezed}.dart`。
-- 脚本构建当前 `rustdesk/` 源码，不向其套用 Android 基线的 Windows 补丁。`build.py` 会通过 pip3 安装便携打包依赖，建议使用独立 Python 环境。最终 EXE 来自 `libs/portable` 打包器，不是 Flutter Release 目录中的裸启动程序。
+- 脚本构建当前 `rustdesk/` 源码，不向其套用 Android 基线的 Windows 补丁。`build.py` 只编译 Flutter Windows 产物，随后由 `res/msi` 的 WiX 项目生成 MSI 安装包；脚本首次运行会自动下载并校验 `nuget.exe`，并还原 WiX/CustomActions 依赖。最终产物是 `dist\uuRustDesk-x64.msi`，不是便携 EXE。
