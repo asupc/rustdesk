@@ -58,10 +58,10 @@ function Build-Exe {
     if (!$env:VCPKG_ROOT -or !(Test-Path "$env:VCPKG_ROOT\vcpkg.exe")) { $missing += 'VCPKG_ROOT' }
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -and !((Test-Path $vswhere) -and (& $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath))) { $missing += 'MSVC x64' }
+    $msbuild = if (Test-Path $vswhere) { & $vswhere -products '*' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1 }
+    if (!$msbuild -and (Get-Command msbuild -ErrorAction SilentlyContinue)) { $msbuild = (Get-Command msbuild).Source }
+    if (!$msbuild) { $missing += 'MSBuild' }
     if ($missing.Count) { throw "缺少桌面构建依赖：$($missing -join ', ')。见 BUILD.md" }
-    $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-    $packed = "rustdesk-$version-install.exe"
-    if (Test-Path $packed) { throw "请先移走旧产物 $packed" }
     $usbmmiddCache = if (Test-Path $tools) { Join-Path $tools 'usbmmidd_v2' } else { Join-Path $env:LOCALAPPDATA 'uu-build\usbmmidd_v2' }
     if (!(Test-Path "$usbmmiddCache\usbmmIdd.inf" -PathType Leaf)) {
         $tmpUsb = Join-Path ([IO.Path]::GetTempPath()) ("uu-usbmmidd-" + [guid]::NewGuid().ToString('N'))
@@ -93,9 +93,47 @@ function Build-Exe {
     Set-Location flutter
     Invoke-Tool flutter pub get
     Set-Location ..
-    Invoke-Tool python3 build.py --portable --flutter --hwcodec --vram
-    if (!(Get-Item $packed).Length) { throw '便携包为空' }
-    Move-Item $packed "$dist\uuRustDesk-x64.exe" -Force
+    Invoke-Tool python3 build.py --portable --flutter --hwcodec --vram --skip-portable-pack
+    $releaseDir = Join-Path $root 'rustdesk\flutter\build\windows\x64\runner\Release'
+    if (!(Test-Path "$releaseDir\rustdesk.exe" -PathType Leaf)) { throw "未找到构建产物 $releaseDir\rustdesk.exe" }
+
+    $nuget = Join-Path $tools 'nuget.exe'
+    if (!(Test-Path $tools)) { $nuget = Join-Path $env:LOCALAPPDATA 'uu-build\nuget.exe' }
+    if (!(Test-Path $nuget -PathType Leaf)) {
+        $tmpNuget = Join-Path ([IO.Path]::GetTempPath()) ("uu-nuget-" + [guid]::NewGuid().ToString('N') + '.exe')
+        try {
+            Invoke-Tool curl.exe -fsSL -o $tmpNuget 'https://dist.nuget.org/win-x86-commandline/v8.0.1/nuget.exe'
+            $nugetHash = (Get-FileHash $tmpNuget -Algorithm SHA256).Hash
+            if ($nugetHash -ne '9D5477E6945035F9200391F20E42446590F8EAB173A0FEF5DD34C00E6F2E67B7') {
+                throw "nuget.exe SHA-256 校验失败: $nugetHash"
+            }
+            [void][IO.Directory]::CreateDirectory((Split-Path $nuget -Parent))
+            Move-Item -Path $tmpNuget -Destination $nuget -Force
+        } finally {
+            if (Test-Path $tmpNuget) { Remove-Item -Path $tmpNuget -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    # preprocess.py 会原地改写 res/msi，复制到临时目录构建以免污染工作树
+    $msiWork = Join-Path $root 'rustdesk\target\msi-work'
+    if (Test-Path $msiWork) { Remove-Item -LiteralPath $msiWork -Recurse -Force }
+    $msiRes = Join-Path $msiWork 'res'
+    [void][IO.Directory]::CreateDirectory($msiRes)
+    Copy-Item -Path (Join-Path $root 'rustdesk\res\msi') -Destination $msiRes -Recurse
+    Copy-Item -Path (Join-Path $root 'rustdesk\res\icon.ico') -Destination (Join-Path $msiRes 'icon.ico')
+    Push-Location (Join-Path $msiRes 'msi')
+    try {
+        Invoke-Tool python3 preprocess.py --arp -d $releaseDir --app-name RustDesk
+        Invoke-Tool $nuget restore msi.sln -NonInteractive
+        $msbuildArgs = @('msi.sln', '-m', '-nr:false', '-p:Configuration=Release', '-p:Platform=x64', '-p:TargetVersion=Windows10', '-v:minimal')
+        Invoke-Tool $msbuild @msbuildArgs
+        $msi = Get-ChildItem -Path 'Package\bin\*\Release\zh-cn\Package.msi' | Select-Object -First 1
+        if (!$msi) { throw '未找到生成的 MSI 安装包' }
+        Move-Item -LiteralPath $msi.FullName -Destination "$dist\uuRustDesk-x64.msi" -Force
+    } finally {
+        Pop-Location
+        Remove-Item -LiteralPath $msiWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 [void][IO.Directory]::CreateDirectory($dist)
