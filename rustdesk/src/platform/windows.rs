@@ -3314,6 +3314,7 @@ fn str_to_device_name(name: &str) -> [u16; 32] {
 pub fn resolutions(name: &str) -> Vec<Resolution> {
     unsafe {
         let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
         let mut v = vec![];
         let mut num = 0;
         let device_name = str_to_device_name(name);
